@@ -53,10 +53,10 @@ implementation that works with any field with sufficient 2-adicity.
 
 This PCS is field-agnostic, the only requirement is that the field implements the
 [`Field256` trait from the `starkom-ff` crate][field256]. Starkom's zkSTARK suite currently provides
-five fields and all work correctly with this PCS: the [BLS12-381 scalar field][bls12-381],
-[BlueSky][bluesky], [Schraderbrau][schraderbrau], [Goldilocks][goldilocks], and
-[KoalaBear][koalabear]. Note that Goldilocks and KoalaBear are small fields but you can use their
-256-bit extensions, respectively [`GL4`][gl4] and [`KB8`][kb8].
+five fields and all work correctly with this PCS: the [BLS12-381 scalar field][bls12-381], the
+[BN254 scalar field][bn254], [BlueSky][bluesky], [Schraderbrau][schraderbrau],
+[Goldilocks][goldilocks], and [KoalaBear][koalabear]. Note that Goldilocks and KoalaBear are small
+fields but you can use their 256-bit extensions, respectively [`GL4`][gl4] and [`KB8`][kb8].
 
 All Fiat-Shamir challenges and opened points are elements of the 256-bit field, but the committed
 polynomials can be defined either over the 256-bit field or over its base field, one batch at a
@@ -68,6 +68,7 @@ Two hash backends are provided, one using SHA2-256 and one using Keccak-256, and
 implemented in the most EVM-friendly possible way. Check out Starkom's [EVM verifier][evm-verifier].
 
 [bls12-381]: https://docs.rs/starkom-ff/latest/starkom_ff/bls12_381/struct.Scalar.html
+[bn254]: https://docs.rs/starkom-bn254
 [bluesky]: https://docs.rs/starkom-bluesky
 [committer-add-base-batch]: https://docs.rs/starkom-pcs/latest/starkom_pcs/struct.Committer.html#method.add_base_batch
 [committer-add-batch]: https://docs.rs/starkom-pcs/latest/starkom_pcs/struct.Committer.html#method.add_batch

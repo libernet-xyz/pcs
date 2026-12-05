@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "starkom-pcs"
-version = "12.0.0"
+version = "12.0.1"
 dependencies = [
  "anyhow",
  "primitive-types",
@@ -805,9 +805,9 @@ dependencies = [
 
 [[package]]
 name = "starkom-poseidon"
-version = "5.1.4"
+version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1670a5dc17b4e4cfde85f4aeffcb955bada4c3003b1d7f34816b0de504ee3f2f"
+checksum = "67cc7f07985cec222252a7ba49f0e63e43bb1ceb56f612655667e9e2ff7e0a2d"
 dependencies = [
  "anyhow",
  "primitive-types",
