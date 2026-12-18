@@ -1,4 +1,4 @@
-use crate::starkom::proto::pcs::v12 as proto;
+use crate::starkom::proto::pcs::v13 as proto;
 use crate::utils;
 use anyhow::{Result, anyhow};
 use primitive_types::{H256, U256, U512};
@@ -10,13 +10,13 @@ use std::marker::PhantomData;
 utils::prost_name!(
     proto::Sha2HashBackend,
     "Sha2HashBackend",
-    "starkom.proto.pcs.v12"
+    "starkom.proto.pcs.v13"
 );
 
 utils::prost_name!(
     proto::KeccakHashBackend,
     "KeccakHashBackend",
-    "starkom.proto.pcs.v12"
+    "starkom.proto.pcs.v13"
 );
 
 /// Describes a hash backend for hashing internal Merkle tree nodes.
@@ -250,11 +250,11 @@ mod tests {
     fn test_hash_backend_type_urls() {
         assert_eq!(
             proto::Sha2HashBackend::type_url(),
-            "type.starkom.io/starkom.proto.pcs.v12.Sha2HashBackend"
+            "type.starkom.io/starkom.proto.pcs.v13.Sha2HashBackend"
         );
         assert_eq!(
             proto::KeccakHashBackend::type_url(),
-            "type.starkom.io/starkom.proto.pcs.v12.KeccakHashBackend"
+            "type.starkom.io/starkom.proto.pcs.v13.KeccakHashBackend"
         );
     }
 

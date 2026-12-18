@@ -1,12 +1,12 @@
 [package]
 name = "starkom-pcs"
-version = "12.0.1"
+version = "13.0.0"
 description = "The DEEP-FRI polynomial commitment scheme used in Starkom."
 license = "Apache-2.0"
 repository = "https://github.com/libernet-xyz/pcs.git"
 readme = "README.md"
 edition = "2024"
-links = "starkom-pcs-v12"
+links = "starkom-pcs-v13"
 
 [package.metadata.docs.rs]
 all-features = true

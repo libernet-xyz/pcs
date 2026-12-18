@@ -1,6 +1,6 @@
 use crate::hash::Hasher;
 use crate::merkle;
-use crate::starkom::proto::pcs::v12 as proto;
+use crate::starkom::proto::pcs::v13 as proto;
 use crate::utils;
 use anyhow::{Result, anyhow};
 use primitive_types::H256;
