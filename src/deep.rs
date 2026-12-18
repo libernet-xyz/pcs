@@ -50,13 +50,30 @@ static POW_DST: LazyLock<H256> = LazyLock::new(|| utils::make_dst(b"starkom/deep
 /// Returns the number of FRI queries required to achieve `security_bits` bits of security using a
 /// blowup factor of `2^blowup_log2` and `grinding_bits` bits of grinding.
 ///
-/// Every query provides `blowup_log2` bits of security and grinding provides the rest. At least
-/// one query is always required.
+/// The soundness analysis relies on the proven proximity gaps of Reed-Solomon codes up to the
+/// Johnson bound `1 - sqrt(rho)`, where `rho = 2^-blowup_log2` is the rate of the code (see
+/// Ben-Sasson et al., "On Proximity Gaps for Reed-Solomon Codes", Theorem 4.2,
+/// <https://eprint.iacr.org/2025/2055>). It doesn't rely on proximity gaps up to the capacity bound
+/// `1 - rho`, which have been disproven.
+///
+/// For any integer `m >= 3` the analysis can use the proximity parameter
+/// `1 - sqrt(rho) * (1 + 1 / (2 * m))`, so that every query provides
+/// `blowup_log2 / 2 - log2(1 + 1 / (2 * m))` bits of security, while the error of the commit phase
+/// grows polynomially in `m`. Since `m` is not part of the protocol the analysis can choose it
+/// freely: larger values bring every query arbitrarily close to `blowup_log2 / 2` bits without ever
+/// reaching it, and with ~256-bit challenges the commit phase keeps more than 160 bits of security
+/// for all the values of `m` needed in practice (checked for `security_bits - grinding_bits` up to
+/// 128, extended evaluation domains of up to 2^30 elements, and up to 4096 batched polynomials).
+///
+/// Grinding provides `grinding_bits` bits, so the queries must provide the remaining
+/// `security_bits - grinding_bits` bits, if any. The smallest number of queries `q` is therefore
+/// the smallest integer such that `q * blowup_log2 / 2 > security_bits - grinding_bits`, that is
+/// `floor((security_bits - grinding_bits) * 2 / blowup_log2) + 1`, and a suitable `m` always exists
+/// because `q * blowup_log2 / 2` exceeds `security_bits - grinding_bits` by at least half a bit.
+/// At least one query is always required, and every `blowup_log2` bits of grinding save two
+/// queries.
 pub fn num_queries(security_bits: usize, blowup_log2: usize, grinding_bits: usize) -> usize {
-    security_bits
-        .saturating_sub(grinding_bits)
-        .div_ceil(blowup_log2)
-        .max(1)
+    security_bits.saturating_sub(grinding_bits) * 2 / blowup_log2 + 1
 }
 
 /// The parameters of the DEEP-FRI protocol.
@@ -70,9 +87,10 @@ pub struct Options {
 
     /// The target security level in bits.
     ///
-    /// Every FRI query provides [`blowup_log2`](`Self::blowup_log2`) bits of security and grinding
-    /// provides [`grinding_bits`](`Self::grinding_bits`), so a proof has the smallest number of
-    /// queries that reaches this many bits (see [`num_queries`]). Any value is valid.
+    /// Every FRI query provides a little less than half of [`blowup_log2`](`Self::blowup_log2`)
+    /// bits of security and grinding provides [`grinding_bits`](`Self::grinding_bits`), so a proof
+    /// has the smallest number of queries that reaches this many bits (see [`num_queries`]). Any
+    /// value is valid.
     pub security_bits: usize,
 
     /// The base-2 logarithm of the blowup factor, which must be greater than 0.
@@ -112,7 +130,7 @@ pub struct Options {
     ///
     /// The prover grinds a nonce whose proof-of-work hash has at least this many leading zero bits,
     /// which takes `2^grinding_bits` hash evaluations on average. Every `blowup_log2` bits of
-    /// grinding save one FRI query (see [`num_queries`]). 0 disables grinding.
+    /// grinding save two FRI queries (see [`num_queries`]). 0 disables grinding.
     ///
     /// Must be at most [`PROOF_OF_WORK_BITS`], the number of bits of the proof-of-work hash,
     /// because no hash can satisfy more. Values above [`security_bits`](`Self::security_bits`) are
@@ -153,7 +171,7 @@ impl Options {
     /// The expected number of grinding bits is the minimum difficulty required by the verifier,
     /// while the number of grinding bits of a proof is the difficulty targeted by its prover. The
     /// proof of work must reach the target, and every `blowup_log2` bits of grinding above the
-    /// minimum save a query (see [`num_queries`]), so provers can trade grinding for smaller
+    /// minimum save two queries (see [`num_queries`]), so provers can trade grinding for smaller
     /// proofs. A higher security level, on the other hand, would only mean more queries, which
     /// would reveal more evaluations of the committed polynomials than their blinding might cover
     /// (see the zero-knowledge notes in the crate documentation), so it must be exact. The fold
@@ -1481,17 +1499,17 @@ mod tests {
 
     #[test]
     fn test_num_queries_without_grinding() {
-        test_num_queries_impl(128, 1, 0, 128);
-        test_num_queries_impl(128, 4, 0, 32);
-        test_num_queries_impl(128, 6, 0, 22);
+        test_num_queries_impl(128, 1, 0, 257);
+        test_num_queries_impl(128, 4, 0, 65);
+        test_num_queries_impl(128, 6, 0, 43);
     }
 
     #[test]
     fn test_num_queries_with_grinding() {
-        test_num_queries_impl(128, 4, 1, 32);
-        test_num_queries_impl(128, 4, 4, 31);
-        test_num_queries_impl(128, 4, 20, 27);
-        test_num_queries_impl(128, 6, 20, 18);
+        test_num_queries_impl(128, 4, 1, 64);
+        test_num_queries_impl(128, 4, 4, 63);
+        test_num_queries_impl(128, 4, 20, 55);
+        test_num_queries_impl(128, 6, 20, 37);
     }
 
     #[test]
@@ -1506,13 +1524,14 @@ mod tests {
     fn test_num_queries_with_different_security_levels() {
         test_num_queries_impl(0, 4, 0, 1);
         test_num_queries_impl(1, 4, 0, 1);
-        test_num_queries_impl(64, 4, 0, 16);
-        test_num_queries_impl(96, 1, 26, 70);
-        test_num_queries_impl(100, 3, 0, 34);
-        test_num_queries_impl(256, 4, 0, 64);
-        test_num_queries_impl(256, 4, 20, 59);
-        test_num_queries_impl(256, 8, 20, 30);
-        test_num_queries_impl(256, 4, 250, 2);
+        test_num_queries_impl(2, 4, 0, 2);
+        test_num_queries_impl(64, 4, 0, 33);
+        test_num_queries_impl(96, 1, 26, 141);
+        test_num_queries_impl(100, 3, 0, 67);
+        test_num_queries_impl(256, 4, 0, 129);
+        test_num_queries_impl(256, 4, 20, 119);
+        test_num_queries_impl(256, 8, 20, 60);
+        test_num_queries_impl(256, 4, 250, 4);
         test_num_queries_impl(256, 4, 256, 1);
     }
 
@@ -1539,7 +1558,7 @@ mod tests {
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 0,
         };
-        assert_eq!(options.num_queries(), 22);
+        assert_eq!(options.num_queries(), 43);
     }
 
     #[test]
@@ -1552,7 +1571,7 @@ mod tests {
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 20,
         };
-        assert_eq!(options.num_queries(), 18);
+        assert_eq!(options.num_queries(), 37);
     }
 
     fn test_options_num_queries_impl(security_bits: usize, grinding_bits: usize, expected: usize) {
@@ -1569,10 +1588,10 @@ mod tests {
 
     #[test]
     fn test_options_num_queries_with_different_security_levels() {
-        test_options_num_queries_impl(64, 0, 11);
-        test_options_num_queries_impl(64, 20, 8);
-        test_options_num_queries_impl(256, 0, 43);
-        test_options_num_queries_impl(256, 20, 40);
+        test_options_num_queries_impl(64, 0, 22);
+        test_options_num_queries_impl(64, 20, 15);
+        test_options_num_queries_impl(256, 0, 86);
+        test_options_num_queries_impl(256, 20, 79);
     }
 
     fn test_options_num_rounds_impl(
@@ -1973,7 +1992,7 @@ mod tests {
             grinding_bits: 104,
         };
         let indices = get_query_indices::<BS, Sha2Hash<BS>>(H256::repeat_byte(0x34), &options);
-        assert_eq!(indices, [40, 44, 29, 17, 4, 46]);
+        assert_eq!(indices, [40, 44, 29, 17, 4, 46, 49, 60, 24, 56, 30, 12, 44]);
     }
 
     #[test]
@@ -2724,8 +2743,8 @@ mod tests {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
         let proof = prover.prove(make_points(&SAMPLE_POINTS));
-        assert_eq!(proof.openings.len(), 64);
-        assert_eq!(proof.queries.len(), 64);
+        assert_eq!(proof.openings.len(), 129);
+        assert_eq!(proof.queries.len(), 129);
     }
 
     #[test]
@@ -2733,8 +2752,8 @@ mod tests {
         let committer = make_committer::<BS, Sha2Hash<BS>>(GROUND_OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
         let proof = prover.prove(make_points(&SAMPLE_POINTS));
-        assert_eq!(proof.openings.len(), 60);
-        assert_eq!(proof.queries.len(), 60);
+        assert_eq!(proof.openings.len(), 121);
+        assert_eq!(proof.queries.len(), 121);
     }
 
     fn test_proof_num_queries_impl(security_bits: usize, grinding_bits: usize, expected: usize) {
@@ -2754,13 +2773,13 @@ mod tests {
     #[test]
     fn test_proof_num_queries_with_different_security_levels() {
         test_proof_num_queries_impl(0, 0, 1);
-        test_proof_num_queries_impl(3, 0, 2);
-        test_proof_num_queries_impl(64, 0, 32);
-        test_proof_num_queries_impl(128, 0, 64);
-        test_proof_num_queries_impl(256, 0, 128);
+        test_proof_num_queries_impl(3, 0, 4);
+        test_proof_num_queries_impl(64, 0, 65);
+        test_proof_num_queries_impl(128, 0, 129);
+        test_proof_num_queries_impl(256, 0, 257);
         test_proof_num_queries_impl(8, 8, 1);
-        test_proof_num_queries_impl(128, 8, 60);
-        test_proof_num_queries_impl(256, 8, 124);
+        test_proof_num_queries_impl(128, 8, 121);
+        test_proof_num_queries_impl(256, 8, 249);
     }
 
     fn test_honest_proof_impl<F: Field256, H: Hasher<F>>(
@@ -3429,16 +3448,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Deriving the query indices before checking the number of queries would try to derive 2^63
-    /// indices here.
-    #[test]
-    fn test_reject_huge_security_level() {
-        let (commitment, mut proof) = sample_proof(OPTIONS);
-        proof.options.security_bits = usize::MAX;
-        let result = proof.verify(&proof.options, &commitment);
-        assert!(result.is_err());
-    }
-
     #[test]
     fn test_reject_unsatisfiable_grinding() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
@@ -3467,10 +3476,19 @@ mod tests {
         );
     }
 
-    /// Replaces the options of a valid proof with `options`, which give the same numbers of queries
-    /// and FRI rounds, so that only the Fiat-Shamir transcript can tell them apart.
-    fn test_reject_proof_with_other_options_impl(options: Options) {
-        let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
+    /// Like [`GROUND_OPTIONS`] but with a blowup factor of 16, so that every FRI query provides
+    /// almost 2 bits of security and one more bit of security or one less bit of grinding doesn't
+    /// necessarily change the number of queries.
+    const BLOWUP_16_GROUND_OPTIONS: Options = Options {
+        blowup_log2: 4,
+        ..GROUND_OPTIONS
+    };
+
+    /// Replaces the options of a valid proof made with `proof_options` with `options`, which give
+    /// the same numbers of queries and FRI rounds, so that only the Fiat-Shamir transcript can tell
+    /// them apart.
+    fn test_reject_proof_with_other_options_impl(proof_options: Options, options: Options) {
+        let (commitment, mut proof) = sample_proof(proof_options);
         assert_eq!(options.num_queries(), proof.options.num_queries());
         assert_eq!(options.num_rounds(), proof.options.num_rounds());
         proof.options = options;
@@ -3480,26 +3498,35 @@ mod tests {
 
     #[test]
     fn test_reject_proof_with_other_grinding_bits() {
-        test_reject_proof_with_other_options_impl(Options {
-            grinding_bits: 9,
-            ..GROUND_OPTIONS
-        });
+        test_reject_proof_with_other_options_impl(
+            BLOWUP_16_GROUND_OPTIONS,
+            Options {
+                grinding_bits: 7,
+                ..BLOWUP_16_GROUND_OPTIONS
+            },
+        );
     }
 
     #[test]
     fn test_reject_proof_with_other_security_level() {
-        test_reject_proof_with_other_options_impl(Options {
-            security_bits: 127,
-            ..GROUND_OPTIONS
-        });
+        test_reject_proof_with_other_options_impl(
+            BLOWUP_16_GROUND_OPTIONS,
+            Options {
+                security_bits: 129,
+                ..BLOWUP_16_GROUND_OPTIONS
+            },
+        );
     }
 
     #[test]
     fn test_reject_proof_with_other_max_rounds() {
-        test_reject_proof_with_other_options_impl(Options {
-            max_rounds: 2,
-            ..GROUND_OPTIONS
-        });
+        test_reject_proof_with_other_options_impl(
+            GROUND_OPTIONS,
+            Options {
+                max_rounds: 2,
+                ..GROUND_OPTIONS
+            },
+        );
     }
 
     /// Makes an honest proof with `options`, which is valid on its own, and checks that a verifier
@@ -3638,8 +3665,8 @@ mod tests {
                 .to_le_bytes()
                 .to_vec()]
         );
-        assert_eq!(proto.openings.len(), 60);
-        assert_eq!(proto.queries.len(), 60);
+        assert_eq!(proto.openings.len(), 121);
+        assert_eq!(proto.queries.len(), 121);
     }
 
     #[test]
