@@ -94,7 +94,7 @@ impl Options {
         if self.max_gpu_stall_millis == 0 {
             return Err(anyhow!("invalid maximum GPU stall of 0 ms"));
         }
-        if !(1..=100).contains(&self.target_gpu_stall_percent) {
+        if self.target_gpu_stall_percent < 1 || self.target_gpu_stall_percent > 100 {
             return Err(anyhow!(
                 "invalid target GPU stall of {}% (must be between 1% and 100%)",
                 self.target_gpu_stall_percent
@@ -124,14 +124,6 @@ impl Options {
 
     /// Returns the number of nonces of the next batch after a batch of `batch_size` nonces took
     /// `elapsed`.
-    ///
-    /// Assuming that the time of a batch grows linearly with its size, the next batch is sized to
-    /// take [`Self::target_gpu_stall_percent`] of [`Self::max_gpu_stall_millis`], but it's at most
-    /// [`Self::max_batch_growth`] times as large as the previous one, which is also the growth when
-    /// `elapsed` is 0 (possible with a coarse timer). Batches therefore keep growing by that factor
-    /// while they're short, never overshoot the target as long as their time is linear in their
-    /// size, and shrink back to the target in a single step after a slow batch. The result is
-    /// clamped between [`Self::min_batch_size`] and [`Self::max_batch_size`].
     fn next_batch_size(&self, batch_size: usize, elapsed: Duration) -> usize {
         let batch_size = batch_size as u128;
         let elapsed = elapsed.as_nanos();
@@ -340,8 +332,8 @@ fn hash_to_u32s(hash: H256) -> [u32; 8] {
     std::array::from_fn(|i| u32::from_be_bytes(chunks[i]))
 }
 
-/// The buffers of a single search, so that several searches can run on the same grinder at the
-/// same time.
+/// The buffers of a single search, so that several searches can run on the same grinder at the same
+/// time.
 struct SearchBuffers {
     params: wgpu::Buffer,
     result: wgpu::Buffer,
@@ -378,21 +370,15 @@ mod internal {
         prepare_pipeline: wgpu::ComputePipeline,
         search_pipeline: wgpu::ComputePipeline,
         options: Options,
-        /// The size of the next batch, so that every search resumes the adaptation of the previous
-        /// ones rather than starting from [`Options::min_batch_size`] again.
         batch_size: AtomicUsize,
         _hash: PhantomData<fn() -> H>,
     }
 
     impl<H: GpuHash> GpuGrinderImpl<H> {
-        /// Opens the GPU and compiles the search shader, which takes a while: keep the grinder for
-        /// all the proofs to make.
+        /// Opens the GPU and compiles the search shader.
         ///
-        /// The result is a future because in browsers the GPU can only be awaited; native callers
-        /// can block on it with any executor.
-        ///
-        /// Returns an error if `options` are invalid (see [`Options::validate`]) or if no GPU is
-        /// available.
+        /// Returns an error if the `options` are invalid (see [`Options::validate`]) or if no GPU
+        /// is available.
         pub async fn new(options: Options) -> Result<Self> {
             options.validate()?;
             let gpu = Gpu::new().await?;
@@ -416,8 +402,10 @@ mod internal {
         }
 
         /// Computes the proof-of-work hash of a nonce on the CPU, i.e. the hash of the transcript
-        /// `[seed, nonce]` with `dst` (see
-        /// [`Hasher::hash_transcript`](`crate::hash::Hasher::hash_transcript`)).
+        /// `[seed, nonce]` with `dst`.
+        ///
+        /// This is used to double-check the nonce returned by the GPU on the CPU before handing it
+        /// over to the caller.
         fn proof_of_work_hash(dst: H256, seed: H256, nonce: u64) -> H256 {
             let mut hasher = H::new();
             hasher.update(dst.as_bytes());
@@ -521,7 +509,6 @@ mod internal {
                 params[18] = num_nonces as u32;
                 let start = Instant::now();
                 let offset = self.run_batch(&buffers, &params, num_nonces).await?;
-                // A batch cut short by the end of `nonces` doesn't tell how long a full one takes.
                 if num_nonces == batch_size {
                     batch_size = self.options.next_batch_size(batch_size, start.elapsed());
                     self.batch_size.store(batch_size, Ordering::Relaxed);
