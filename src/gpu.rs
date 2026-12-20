@@ -762,11 +762,11 @@ mod tests {
 fn main() {
   var state = INITIAL_STATE;
   for (var i = 0u; i < arrayLength(&inputs) / 16u; i++) {
-var block: array<u32, 16>;
-for (var j = 0u; j < 16u; j++) {
-  block[j] = inputs[16u * i + j];
-}
-state = compress(state, block);
+    var block: array<u32, 16>;
+    for (var j = 0u; j < 16u; j++) {
+      block[j] = inputs[16u * i + j];
+    }
+    state = compress(state, block);
   }
   outputs = state;
 }
@@ -779,14 +779,14 @@ state = compress(state, block);
 fn main() {
   var state: array<vec2<u32>, 25>;
   for (var i = 0u; i < arrayLength(&inputs) / 34u; i++) {
-for (var j = 0u; j < 17u; j++) {
-  state[j] ^= vec2<u32>(inputs[34u * i + 2u * j], inputs[34u * i + 2u * j + 1u]);
-}
-state = permute(state);
+    for (var j = 0u; j < 17u; j++) {
+      state[j] ^= vec2<u32>(inputs[34u * i + 2u * j], inputs[34u * i + 2u * j + 1u]);
+    }
+    state = permute(state);
   }
   for (var j = 0u; j < 4u; j++) {
-outputs[2u * j] = state[j].x;
-outputs[2u * j + 1u] = state[j].y;
+    outputs[2u * j] = state[j].x;
+    outputs[2u * j + 1u] = state[j].y;
   }
 }
 ";
@@ -799,8 +799,8 @@ fn main() {
   var dst: array<u32, 8>;
   var seed: array<u32, 8>;
   for (var i = 0u; i < 8u; i++) {
-dst[i] = inputs[i];
-seed[i] = inputs[8u + i];
+    dst[i] = inputs[i];
+    seed[i] = inputs[8u + i];
   }
   outputs = proof_of_work_hash(prepare(dst, seed), inputs[16], inputs[17]);
 }

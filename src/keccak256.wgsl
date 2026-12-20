@@ -1,5 +1,5 @@
 // Keccak-256 (the original Keccak padding, as in Ethereum) and the proof-of-work hash of the
-// Keccak-256 hash backend (see `grind.wgsl`).
+// Keccak-256 hash backend.
 //
 // WGSL has no 64-bit integers, so every 64-bit lane of the Keccak state is a `vec2<u32>` with the
 // least significant 32 bits in `x` and the most significant ones in `y`. The state is indexed by

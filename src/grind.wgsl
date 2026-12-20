@@ -8,11 +8,9 @@
 //   fn proof_of_work_hash(prepared: array<u32, 16>, nonce_high: u32, nonce_low: u32)
 //       -> array<u32, 8>
 //
-// The proof-of-work hash of a nonce is the hash of the transcript `[seed, nonce]` with `dst` (see
-// `Hasher::hash_transcript`), i.e. of `dst || 2 || seed || nonce`, where 2 is the length of the
-// transcript and the nonce is a 64-bit integer, both encoded as 256-bit big-endian integers. `dst`,
-// `seed` and the hash are given as eight big-endian 32-bit integers, and the nonce as its most and
-// least significant 32 bits.
+// The proof-of-work hash of a nonce is the hash of `dst || 2 || seed || nonce`, where each
+// component is a 256-bit big-endian integer. `dst` is a fixed domain separator tag, `seed` is a
+// caller-provided transcript hash, and `nonce` is the free parameter we're grinding.
 //
 // The search runs in batches: `prepare_search` runs once per search, then `search` runs once per
 // batch, with one invocation per nonce.

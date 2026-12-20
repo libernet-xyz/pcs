@@ -1,4 +1,4 @@
-// SHA-256 (FIPS 180-4) and the proof-of-work hash of the SHA2 hash backend (see `grind.wgsl`).
+// SHA-256 (FIPS 180-4) and the proof-of-work hash of the SHA2 hash backend.
 
 // The SHA-256 initial state.
 const INITIAL_STATE = array<u32, 8>(
