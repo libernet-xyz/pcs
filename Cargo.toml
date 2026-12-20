@@ -14,8 +14,13 @@ all-features = true
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = ["gpu"]
+gpu = ["dep:futures-channel", "dep:web-time", "dep:wgpu"]
+
 [dependencies]
 anyhow = "1.0.105"
+futures-channel = { version = "0.3.34", optional = true }
 primitive-types = "0.14.0"
 prost = "0.14.6"
 prost-types = "0.14.6"
@@ -25,8 +30,11 @@ starkom-ff = "5.0.4"
 starkom-poly = "4.6.5"
 starkom-poseidon = "5.2.1"
 starkom-poseidon2 = "7.1.4"
+web-time = { version = "1.1.0", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 
 [dev-dependencies]
+pollster = "1.0.3"
 starkom-bluesky = "4.0.2"
 starkom-goldilocks = "4.0.1"
 starkom-koalabear = "2.0.1"

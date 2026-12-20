@@ -7,6 +7,9 @@ use starkom_ff::{Field, Field256};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
+#[cfg(feature = "gpu")]
+use crate::gpu::{self, GpuGrinder};
+
 utils::prost_name!(
     proto::Sha2HashBackend,
     "Sha2HashBackend",
@@ -74,6 +77,22 @@ pub trait Hasher<F: Field256>: MerkleHasher {
         let challenge = hash % modulus;
         F::try_from_be_bytes(&challenge.to_big_endian()[32..]).unwrap()
     }
+
+    /// Opens the GPU and returns a [`GpuGrinder`] for the proof of work of this hash backend,
+    /// configured with `options`. Only available with the `gpu` feature.
+    ///
+    /// GPU grinders are stateless and can be reused across proofs, and since their initialization
+    /// can take a while it is actually recommended to cache and reuse them.
+    ///
+    /// This function returns an error if `options` are invalid (see [`gpu::Options::validate`]) or
+    /// if a GPU is not available. Hash backends that don't have a GPU implementation also return an
+    /// error.
+    #[cfg(feature = "gpu")]
+    fn gpu_grinder(
+        _options: gpu::Options,
+    ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend {
+        async { Err(anyhow!("this hash backend has no GPU grinder")) }
+    }
 }
 
 mod internal {
@@ -81,8 +100,15 @@ mod internal {
 
     pub trait LowLevelHash: Debug + Default {
         type ProtoTag: prost::Message + prost::Name + Default;
+
         fn update(&mut self, bytes: &[u8]);
+
         fn finalize(self) -> H256;
+
+        #[cfg(feature = "gpu")]
+        fn gpu_grinder(
+            options: gpu::Options,
+        ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend;
     }
 
     #[derive(Debug, Default)]
@@ -100,6 +126,11 @@ mod internal {
         fn finalize(self) -> H256 {
             H256::from_slice(self.hasher.finalize().as_slice())
         }
+
+        #[cfg(feature = "gpu")]
+        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn GpuGrinder>> {
+            Ok(Box::new(gpu::Sha2GpuGrinder::new(options).await?))
+        }
     }
 
     #[derive(Debug, Default)]
@@ -116,6 +147,11 @@ mod internal {
 
         fn finalize(self) -> H256 {
             H256::from_slice(self.hasher.finalize().as_slice())
+        }
+
+        #[cfg(feature = "gpu")]
+        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn GpuGrinder>> {
+            Ok(Box::new(gpu::Keccak256GpuGrinder::new(options).await?))
         }
     }
 
@@ -211,6 +247,13 @@ mod internal {
                 hasher.update(element.as_bytes());
             }
             hasher.finalize()
+        }
+
+        #[cfg(feature = "gpu")]
+        fn gpu_grinder(
+            options: gpu::Options,
+        ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend {
+            H::gpu_grinder(options)
         }
     }
 }
@@ -612,5 +655,81 @@ mod tests {
             ),
             parse("0x31429fe891097e8ff3ef2414039309efc1de6fd301643e5e82abe1c8b1d6ca5a")
         );
+    }
+
+    #[cfg(feature = "gpu")]
+    mod gpu_grinder {
+        use super::*;
+        use pollster::block_on;
+
+        fn dst() -> H256 {
+            parse("0x3c8a5b1f9e2d47c6a0b3e8f1d2c4b5a69788e7d6c5b4a3928170f6e5d4c3b2a1")
+        }
+
+        fn seed() -> H256 {
+            parse("0x9f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        }
+
+        #[test]
+        fn test_sha2_gpu_grinder() {
+            let grinder = block_on(Sha2Hash::<BS>::gpu_grinder(gpu::Options::default())).unwrap();
+            assert_eq!(
+                block_on(grinder.grind_nonce(dst(), seed(), 12)).unwrap(),
+                Some(2101)
+            );
+        }
+
+        #[test]
+        fn test_keccak256_gpu_grinder() {
+            let grinder =
+                block_on(Keccak256Hash::<GL4>::gpu_grinder(gpu::Options::default())).unwrap();
+            assert_eq!(
+                block_on(grinder.grind_nonce(dst(), seed(), 12)).unwrap(),
+                Some(2339)
+            );
+        }
+
+        /// A hash backend without a GPU grinder.
+        struct NoGpuHash;
+
+        impl MerkleHasher for NoGpuHash {
+            type ProtoTag = proto::Sha2HashBackend;
+
+            fn hash_binary(left: H256, right: H256) -> H256 {
+                Sha2Hash::<BS>::hash_binary(left, right)
+            }
+
+            fn hash_ternary(children: [H256; 3]) -> H256 {
+                Sha2Hash::<BS>::hash_ternary(children)
+            }
+
+            fn load_hash(bytes: &[u8]) -> Result<H256> {
+                Sha2Hash::<BS>::load_hash(bytes)
+            }
+        }
+
+        impl Hasher<BS> for NoGpuHash {
+            fn hash(inputs: impl IntoIterator<Item = <BS as Field>::BaseField>) -> H256 {
+                Sha2Hash::<BS>::hash(inputs)
+            }
+
+            fn hash_transcript(dst: H256, transcript: &[H256]) -> H256 {
+                Sha2Hash::<BS>::hash_transcript(dst, transcript)
+            }
+        }
+
+        #[test]
+        fn test_gpu_grinder_invalid_options() {
+            let options = gpu::Options {
+                initial_batch_size: 0,
+                ..Default::default()
+            };
+            assert!(block_on(Sha2Hash::<BS>::gpu_grinder(options)).is_err());
+        }
+
+        #[test]
+        fn test_no_gpu_grinder() {
+            assert!(block_on(NoGpuHash::gpu_grinder(gpu::Options::default())).is_err());
+        }
     }
 }

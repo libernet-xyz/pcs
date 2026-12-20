@@ -13,6 +13,9 @@ pub mod starkom {
     }
 }
 
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 mod deep;
 mod merkle;
 mod utils;
