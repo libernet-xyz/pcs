@@ -1220,7 +1220,7 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
     /// 2^[`grinding_bits`](`Options::grinding_bits`) hash evaluations on average.
     ///
     /// Panics if any of the points lies inside the evaluation domain.
-    pub fn prove(&self, points: BTreeSet<F>) -> Proof<F, H> {
+    pub async fn prove(&self, points: BTreeSet<F>) -> Proof<F, H> {
         check_points_off_domain(points.iter().copied(), self.options.extended_domain_size())
             .unwrap();
 
@@ -1297,6 +1297,7 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
 mod tests {
     use super::*;
     use crate::hash::{Keccak256Hash, Sha2Hash};
+    use crate::utils::block_on;
     use starkom_bluesky::Scalar as BS;
     use starkom_goldilocks::{GL, GL4};
     use starkom_koalabear::KB8;
@@ -1392,7 +1393,7 @@ mod tests {
     fn sample_proof(options: Options) -> SampleProof<BS> {
         let committer = make_committer(options, &SAMPLE_BATCHES);
         let (commitment, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         (commitment, proof)
     }
 
@@ -1405,7 +1406,7 @@ mod tests {
     fn sample_mixed_proof() -> SampleProof<GL4> {
         let committer = make_mixed_committer(OPTIONS, &SAMPLE_BATCHES, &MIXED_BASE_FIELDS);
         let (commitment, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         (commitment, proof)
     }
 
@@ -2597,14 +2598,14 @@ mod tests {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
         let z = Polynomial::<BS>::coset_element2(3, OPTIONS.extended_domain_size());
-        prover.prove(BTreeSet::from([z]));
+        block_on(prover.prove(BTreeSet::from([z])));
     }
 
     #[test]
     fn test_proof_points() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(
             *proof.points(),
             BTreeMap::from([
@@ -2663,7 +2664,7 @@ mod tests {
         );
         let (_, prover) = committer.commit();
         let z = GL4::from_base_coordinates(&[1u32, 2, 3, 4].map(GL::from));
-        let proof = prover.prove(BTreeSet::from([z]));
+        let proof = block_on(prover.prove(BTreeSet::from([z])));
         assert_eq!(
             proof.points()[&z],
             [
@@ -2678,7 +2679,7 @@ mod tests {
     fn test_proof_options() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(*proof.options(), OPTIONS);
     }
 
@@ -2699,7 +2700,7 @@ mod tests {
     fn test_proof_fri_roots() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(
             proof.fri_commitment.roots(),
             [
@@ -2713,7 +2714,7 @@ mod tests {
     fn test_proof_folded_quotient() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(
             proof.fri_commitment.folded_polynomial().coefficients(),
             [parse::<BS>(
@@ -2726,7 +2727,7 @@ mod tests {
     fn test_proof_nonce_without_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(proof.nonce(), 0);
     }
 
@@ -2734,7 +2735,7 @@ mod tests {
     fn test_proof_nonce_with_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(GROUND_OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(proof.nonce(), 28);
     }
 
@@ -2742,7 +2743,7 @@ mod tests {
     fn test_proof_size_without_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(proof.openings.len(), 129);
         assert_eq!(proof.queries.len(), 129);
     }
@@ -2751,7 +2752,7 @@ mod tests {
     fn test_proof_size_with_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(GROUND_OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         assert_eq!(proof.openings.len(), 121);
         assert_eq!(proof.queries.len(), 121);
     }
@@ -2790,7 +2791,7 @@ mod tests {
     ) {
         let committer = make_mixed_committer::<F, H>(options, batches, base_fields);
         let (commitment, prover) = committer.commit();
-        let proof = prover.prove(make_points(points));
+        let proof = block_on(prover.prove(make_points(points)));
         let result = proof.verify(&proof.options, &commitment);
         assert!(result.is_ok());
     }
@@ -3034,8 +3035,8 @@ mod tests {
     fn test_several_proofs_for_the_same_commitment() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (commitment, prover) = committer.commit();
-        let proof1 = prover.prove(make_points(&SAMPLE_POINTS));
-        let proof2 = prover.prove(make_points(&[789]));
+        let proof1 = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof2 = block_on(prover.prove(make_points(&[789])));
         assert!(proof1.verify(&proof1.options, &commitment).is_ok());
         assert!(proof2.verify(&proof2.options, &commitment).is_ok());
     }
@@ -3315,7 +3316,7 @@ mod tests {
         let committer =
             make_mixed_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES, &MIXED_BASE_FIELDS);
         let (commitment, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         let mut base_relabeled = commitment.clone();
         base_relabeled.batches[0].base_field = false;
         let mut extension_relabeled = commitment.clone();
@@ -3388,7 +3389,7 @@ mod tests {
             &[&[&[11, 22, 33, 44]]],
         );
         let (_, other_prover) = committer.commit();
-        let mut other_proof = other_prover.prove(make_points(&[123]));
+        let mut other_proof = block_on(other_prover.prove(make_points(&[123])));
         proof.openings[0][0] = other_proof.openings[0].remove(0);
         let result = proof.verify(&proof.options, &commitment);
         assert!(result.is_err());
@@ -3714,7 +3715,7 @@ mod tests {
             &MIXED_BASE_FIELDS,
         );
         let (_, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         let proto = proof.to_proto();
         assert_eq!(proto.points[0].z.len(), 31);
         assert!(proto.points[0].v.iter().all(|value| value.len() == 31));
@@ -3741,7 +3742,7 @@ mod tests {
             &MIXED_BASE_FIELDS,
         );
         let (commitment, prover) = committer.commit();
-        let proof = prover.prove(make_points(&SAMPLE_POINTS));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
         let commitment_proto = commitment.to_proto();
         let proof_proto = proof.to_proto();
         let commitment =

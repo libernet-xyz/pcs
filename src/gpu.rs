@@ -174,7 +174,7 @@ pub trait GpuGrinder: Debug + wgpu::WasmNotSendSync {
     /// of this crate also check the result on the CPU before returning it.
     ///
     /// The result is a future because in browsers the GPU can only be awaited; native callers can
-    /// block on it with any executor, e.g. `pollster::block_on`.
+    /// block on it with any executor.
     ///
     /// Returns an error if `grinding_bits` exceeds 256 or if the GPU fails.
     fn grind_nonce(&self, dst: H256, seed: H256, grinding_bits: usize) -> GrindNonceFuture<'_>;
@@ -389,7 +389,7 @@ mod internal {
         /// all the proofs to make.
         ///
         /// The result is a future because in browsers the GPU can only be awaited; native callers
-        /// can block on it with any executor, e.g. `pollster::block_on`.
+        /// can block on it with any executor.
         ///
         /// Returns an error if `options` are invalid (see [`Options::validate`]) or if no GPU is
         /// available.
@@ -553,8 +553,8 @@ mod internal {
 mod tests {
     use super::*;
     use crate::hash::{Hasher, Keccak256Hash, Sha2Hash};
+    use crate::utils::block_on;
     use internal::{GpuGrinderImpl, GpuHash};
-    use pollster::block_on;
     use sha2::Digest;
     use starkom_bluesky::Scalar as BS;
     use std::str::FromStr;

@@ -660,7 +660,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     mod gpu_grinder {
         use super::*;
-        use pollster::block_on;
+        use crate::utils::block_on;
 
         fn dst() -> H256 {
             parse("0x3c8a5b1f9e2d47c6a0b3e8f1d2c4b5a69788e7d6c5b4a3928170f6e5d4c3b2a1")
