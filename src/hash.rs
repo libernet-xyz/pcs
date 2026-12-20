@@ -721,7 +721,7 @@ mod tests {
         #[test]
         fn test_gpu_grinder_invalid_options() {
             let options = gpu::Options {
-                initial_batch_size: 0,
+                min_batch_size: 0,
                 ..Default::default()
             };
             assert!(block_on(Sha2Hash::<BS>::gpu_grinder(options)).is_err());

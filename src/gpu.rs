@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -23,9 +23,7 @@ const NOT_FOUND: u32 = u32::MAX;
 /// proof-of-work hash.
 const GRIND_SHADER: &str = include_str!("grind.wgsl");
 
-/// The size of the `Params` of the search shader, in bytes: the domain separator tag and the seed,
-/// eight 32-bit integers each, followed by the first nonce of the batch (least significant half
-/// first), the batch size, and the number of grinding bits, all as 32-bit integers.
+/// The size of the `Params` of the search shader, in bytes.
 const PARAMS_SIZE: usize = 80;
 
 /// The future returned by [`GpuGrinder::grind_nonce`].
@@ -45,28 +43,46 @@ pub type GrindNonceFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<u64>>>
 pub struct Options {
     /// The longest time, in milliseconds, that a batch should keep the GPU busy.
     ///
-    /// The grinder adapts the size of its batches so that each one takes about this long at most.
-    /// Must be at least 1. The default is 16.
+    /// The grinder adapts the size of its batches so that each one takes
+    /// [`Self::target_gpu_stall_percent`] of this time. Must be at least 1. The default is 16.
     pub max_gpu_stall_millis: usize,
 
-    /// The number of nonces of the first batch of a grinder.
+    /// The share of [`Self::max_gpu_stall_millis`], in percent, that the grinder aims at when
+    /// sizing its batches.
+    ///
+    /// Aiming below the maximum leaves a margin for the variance of the processing times. Must be
+    /// between 1 and 100. The default is 90.
+    pub target_gpu_stall_percent: usize,
+
+    /// The smallest number of nonces of a batch, which is also the size of the first batch of a
+    /// grinder.
     ///
     /// Must be at least 1 and at most [`Self::max_batch_size`]. The default is 256.
-    pub initial_batch_size: usize,
+    pub min_batch_size: usize,
 
     /// The largest number of nonces of a batch.
     ///
-    /// Must be at least [`Self::initial_batch_size`] and at most [`MAX_BATCH_SIZE`] (the latter is
-    /// the default).
+    /// Must be at least [`Self::min_batch_size`] and at most [`MAX_BATCH_SIZE`] (the latter is the
+    /// default).
     pub max_batch_size: usize,
+
+    /// The largest factor by which a batch can grow over the previous one.
+    ///
+    /// Short batches are mostly fixed overhead, so their times are the least reliable measure of
+    /// the speed of the GPU: limiting the growth keeps a single short batch from sizing the next
+    /// one too large. 1 keeps all batches at [`Self::min_batch_size`]. Must be at least 1. The
+    /// default is 2.
+    pub max_batch_growth: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_gpu_stall_millis: 16,
-            initial_batch_size: 256,
+            target_gpu_stall_percent: 90,
+            min_batch_size: 256,
             max_batch_size: MAX_BATCH_SIZE,
+            max_batch_growth: 2,
         }
     }
 }
@@ -78,14 +94,20 @@ impl Options {
         if self.max_gpu_stall_millis == 0 {
             return Err(anyhow!("invalid maximum GPU stall of 0 ms"));
         }
-        if self.initial_batch_size == 0 {
-            return Err(anyhow!("invalid initial batch size 0"));
-        }
-        if self.max_batch_size < self.initial_batch_size {
+        if !(1..=100).contains(&self.target_gpu_stall_percent) {
             return Err(anyhow!(
-                "invalid maximum batch size {} (less than the initial batch size {})",
+                "invalid target GPU stall of {}% (must be between 1% and 100%)",
+                self.target_gpu_stall_percent
+            ));
+        }
+        if self.min_batch_size == 0 {
+            return Err(anyhow!("invalid minimum batch size 0"));
+        }
+        if self.max_batch_size < self.min_batch_size {
+            return Err(anyhow!(
+                "invalid maximum batch size {} (less than the minimum batch size {})",
                 self.max_batch_size,
-                self.initial_batch_size
+                self.min_batch_size
             ));
         }
         if self.max_batch_size > MAX_BATCH_SIZE {
@@ -94,7 +116,31 @@ impl Options {
                 self.max_batch_size
             ));
         }
+        if self.max_batch_growth == 0 {
+            return Err(anyhow!("invalid maximum batch growth 0"));
+        }
         Ok(())
+    }
+
+    /// Returns the number of nonces of the next batch after a batch of `batch_size` nonces took
+    /// `elapsed`.
+    ///
+    /// Assuming that the time of a batch grows linearly with its size, the next batch is sized to
+    /// take [`Self::target_gpu_stall_percent`] of [`Self::max_gpu_stall_millis`], but it's at most
+    /// [`Self::max_batch_growth`] times as large as the previous one, which is also the growth when
+    /// `elapsed` is 0 (possible with a coarse timer). Batches therefore keep growing by that factor
+    /// while they're short, never overshoot the target as long as their time is linear in their
+    /// size, and shrink back to the target in a single step after a slow batch. The result is
+    /// clamped between [`Self::min_batch_size`] and [`Self::max_batch_size`].
+    fn next_batch_size(&self, batch_size: usize, elapsed: Duration) -> usize {
+        let batch_size = batch_size as u128;
+        let elapsed = elapsed.as_nanos();
+        let target = self.max_gpu_stall().as_nanos() * self.target_gpu_stall_percent as u128 / 100;
+        let grown = batch_size * self.max_batch_growth as u128;
+        let next = (batch_size * target)
+            .checked_div(elapsed)
+            .map_or(grown, |next| next.min(grown));
+        next.clamp(self.min_batch_size as u128, self.max_batch_size as u128) as usize
     }
 
     /// Returns [`Self::max_gpu_stall_millis`] as a [`Duration`].
@@ -145,62 +191,6 @@ pub type Sha2GpuGrinder = internal::GpuGrinderImpl<sha2::Sha256>;
 /// Create it with `Keccak256GpuGrinder::new(options)`, or with
 /// [`Hasher::gpu_grinder`](`crate::hash::Hasher::gpu_grinder`) without naming it.
 pub type Keccak256GpuGrinder = internal::GpuGrinderImpl<sha3::Keccak256>;
-
-/// Chooses the number of nonces of every batch of the proof-of-work search, adapting it to the
-/// speed of the GPU so that a batch takes about [`Options::max_gpu_stall_millis`] at most.
-///
-/// The adaptive sizer starts with a search phase beginning with a batch of
-/// [`Options::initial_batch_size`] nonces; when the processing time exceeds
-/// [`Options::max_gpu_stall_millis`] it switches to the adaptive phase that resizes the batch
-/// proportionally so that the estimated processing time fits within
-/// [`Options::max_gpu_stall_millis`] again. The batch size never exceeds
-/// [`Options::max_batch_size`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatchSizer {
-    /// The search phase, with the current batch size.
-    Search(usize),
-    /// The adapt phase, with the current batch size.
-    Adapt(usize),
-}
-
-impl BatchSizer {
-    fn new(options: &Options) -> Self {
-        Self::Search(options.initial_batch_size)
-    }
-
-    fn batch_size(self) -> usize {
-        match self {
-            Self::Search(batch_size) | Self::Adapt(batch_size) => batch_size,
-        }
-    }
-
-    /// Returns the batch sizer to use after a batch of the current size took `elapsed`.
-    fn update(self, elapsed: Duration, options: &Options) -> Self {
-        match self {
-            Self::Search(batch_size) if elapsed > options.max_gpu_stall() => {
-                Self::Adapt((batch_size / 2).max(options.initial_batch_size))
-            }
-            Self::Search(batch_size) if batch_size < options.max_batch_size => {
-                Self::Search((batch_size * 2).min(options.max_batch_size))
-            }
-            Self::Search(batch_size) => Self::Adapt(batch_size),
-            Self::Adapt(batch_size) => {
-                let batch_size = batch_size as u128;
-                let elapsed = elapsed.as_nanos();
-                let limit = options.max_gpu_stall().as_nanos();
-                let batch_size = if elapsed <= limit {
-                    batch_size * (2 * limit - elapsed) / limit
-                } else {
-                    batch_size * limit / elapsed
-                };
-                Self::Adapt(batch_size.clamp(
-                    options.initial_batch_size as u128,
-                    options.max_batch_size as u128,
-                ) as usize)
-            }
-        }
-    }
-}
 
 /// A GPU device and its queue.
 #[derive(Debug)]
@@ -388,9 +378,9 @@ mod internal {
         prepare_pipeline: wgpu::ComputePipeline,
         search_pipeline: wgpu::ComputePipeline,
         options: Options,
-        /// The batch sizer after the latest batch, so that every search resumes the adaptation of
-        /// the previous ones rather than starting from [`Options::initial_batch_size`] again.
-        batch_sizer: Mutex<BatchSizer>,
+        /// The size of the next batch, so that every search resumes the adaptation of the previous
+        /// ones rather than starting from [`Options::min_batch_size`] again.
+        batch_size: AtomicUsize,
         _hash: PhantomData<fn() -> H>,
     }
 
@@ -414,15 +404,15 @@ mod internal {
                 prepare_pipeline,
                 search_pipeline,
                 options,
-                batch_sizer: Mutex::new(BatchSizer::new(&options)),
+                batch_size: AtomicUsize::new(options.min_batch_size),
                 _hash: PhantomData,
             })
         }
 
-        /// Returns the batch sizer that the next search starts with.
+        /// Returns the size of the first batch of the next search.
         #[cfg(test)]
-        pub(super) fn batch_sizer(&self) -> BatchSizer {
-            *self.batch_sizer.lock().unwrap()
+        pub(super) fn batch_size(&self) -> usize {
+            self.batch_size.load(Ordering::Relaxed)
         }
 
         /// Computes the proof-of-work hash of a nonce on the CPU, i.e. the hash of the transcript
@@ -496,7 +486,7 @@ mod internal {
         }
 
         /// Like [`GpuGrinder::grind_nonce`], but only searches `nonces`, in order, in batches sized
-        /// by a [`BatchSizer`].
+        /// by [`Options::next_batch_size`].
         pub(super) async fn grind_nonce_in_range(
             &self,
             dst: H256,
@@ -523,18 +513,18 @@ mod internal {
             );
             let mut next = *nonces.start() as u128;
             let end = *nonces.end() as u128 + 1;
-            let mut sizer = *self.batch_sizer.lock().unwrap();
+            let mut batch_size = self.batch_size.load(Ordering::Relaxed);
             while next < end {
-                let batch_size = (end - next).min(sizer.batch_size() as u128) as usize;
+                let num_nonces = (end - next).min(batch_size as u128) as usize;
                 params[16] = next as u32;
                 params[17] = (next >> 32) as u32;
-                params[18] = batch_size as u32;
+                params[18] = num_nonces as u32;
                 let start = Instant::now();
-                let offset = self.run_batch(&buffers, &params, batch_size).await?;
+                let offset = self.run_batch(&buffers, &params, num_nonces).await?;
                 // A batch cut short by the end of `nonces` doesn't tell how long a full one takes.
-                if batch_size == sizer.batch_size() {
-                    sizer = sizer.update(start.elapsed(), &self.options);
-                    *self.batch_sizer.lock().unwrap() = sizer;
+                if num_nonces == batch_size {
+                    batch_size = self.options.next_batch_size(batch_size, start.elapsed());
+                    self.batch_size.store(batch_size, Ordering::Relaxed);
                 }
                 if let Some(offset) = offset {
                     let nonce = next as u64 + offset as u64;
@@ -546,7 +536,7 @@ mod internal {
                     }
                     return Ok(Some(nonce));
                 }
-                next += batch_size as u128;
+                next += num_nonces as u128;
             }
             Ok(None)
         }
@@ -577,148 +567,135 @@ mod tests {
     fn test_default_options() {
         let options = Options::default();
         assert_eq!(options.max_gpu_stall_millis, 16);
-        assert_eq!(options.initial_batch_size, 256);
+        assert_eq!(options.target_gpu_stall_percent, 90);
+        assert_eq!(options.min_batch_size, 256);
         assert_eq!(options.max_batch_size, 1 << 31);
+        assert_eq!(options.max_batch_growth, 2);
     }
 
-    fn test_valid_options_impl(
+    fn make_options(
         max_gpu_stall_millis: usize,
-        initial_batch_size: usize,
+        target_gpu_stall_percent: usize,
+        min_batch_size: usize,
         max_batch_size: usize,
-    ) {
-        let options = Options {
+        max_batch_growth: usize,
+    ) -> Options {
+        Options {
             max_gpu_stall_millis,
-            initial_batch_size,
+            target_gpu_stall_percent,
+            min_batch_size,
             max_batch_size,
-        };
-        assert!(options.validate().is_ok());
+            max_batch_growth,
+        }
     }
 
     #[test]
     fn test_valid_options() {
-        test_valid_options_impl(16, 256, 1 << 31);
-        test_valid_options_impl(1, 1, 1);
-        test_valid_options_impl(10, 300, 1000);
-        test_valid_options_impl(100, 1 << 31, 1 << 31);
-    }
-
-    fn test_invalid_options_impl(
-        max_gpu_stall_millis: usize,
-        initial_batch_size: usize,
-        max_batch_size: usize,
-    ) {
-        let options = Options {
-            max_gpu_stall_millis,
-            initial_batch_size,
-            max_batch_size,
-        };
-        assert!(options.validate().is_err());
+        assert!(make_options(16, 90, 256, 1 << 31, 2).validate().is_ok());
+        assert!(make_options(1, 1, 1, 1, 1).validate().is_ok());
+        assert!(make_options(10, 100, 300, 1000, 4).validate().is_ok());
+        assert!(
+            make_options(100, 50, 1 << 31, 1 << 31, 2)
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
     fn test_invalid_options() {
-        test_invalid_options_impl(0, 256, 1 << 31);
-        test_invalid_options_impl(16, 0, 1 << 31);
-        test_invalid_options_impl(16, 256, 255);
-        test_invalid_options_impl(16, 256, (1 << 31) + 1);
-    }
-
-    fn test_batch_sizer_update_with_options_impl(
-        options: &Options,
-        sizer: BatchSizer,
-        elapsed_millis: usize,
-        expected: BatchSizer,
-    ) {
-        assert_eq!(
-            sizer.update(Duration::from_millis(elapsed_millis as u64), options),
-            expected
+        assert!(make_options(0, 90, 256, 1 << 31, 2).validate().is_err());
+        assert!(make_options(16, 0, 256, 1 << 31, 2).validate().is_err());
+        assert!(make_options(16, 101, 256, 1 << 31, 2).validate().is_err());
+        assert!(make_options(16, 90, 0, 1 << 31, 2).validate().is_err());
+        assert!(make_options(16, 90, 256, 255, 2).validate().is_err());
+        assert!(
+            make_options(16, 90, 256, (1 << 31) + 1, 2)
+                .validate()
+                .is_err()
         );
+        assert!(make_options(16, 90, 256, 1 << 31, 0).validate().is_err());
     }
 
-    fn test_batch_sizer_update_impl(
-        sizer: BatchSizer,
+    fn test_next_batch_size_with_options_impl(
+        options: &Options,
+        batch_size: usize,
         elapsed_millis: usize,
-        expected: BatchSizer,
+        expected: usize,
     ) {
-        test_batch_sizer_update_with_options_impl(
+        let elapsed = Duration::from_millis(elapsed_millis as u64);
+        assert_eq!(options.next_batch_size(batch_size, elapsed), expected);
+    }
+
+    fn test_next_batch_size_impl(batch_size: usize, elapsed_millis: usize, expected: usize) {
+        test_next_batch_size_with_options_impl(
             &Options::default(),
-            sizer,
+            batch_size,
             elapsed_millis,
             expected,
         );
     }
 
+    /// With the default options the target is 90% of 16 ms, i.e. 14.4 ms.
     #[test]
-    fn test_initial_batch_size() {
-        let options = Options {
-            initial_batch_size: 1000,
-            ..Default::default()
-        };
-        assert_eq!(
-            BatchSizer::new(&Options::default()),
-            BatchSizer::Search(256)
-        );
-        assert_eq!(BatchSizer::new(&options), BatchSizer::Search(1000));
-        assert_eq!(BatchSizer::new(&options).batch_size(), 1000);
+    fn test_next_batch_size() {
+        test_next_batch_size_impl(1000, 8, 1800);
+        test_next_batch_size_impl(1000, 10, 1440);
+        test_next_batch_size_impl(1000, 16, 900);
+        test_next_batch_size_impl(1000, 32, 450);
+        test_next_batch_size_impl(10000, 160, 900);
     }
 
     #[test]
-    fn test_batch_sizer_search_phase() {
-        test_batch_sizer_update_impl(BatchSizer::Search(256), 0, BatchSizer::Search(512));
-        test_batch_sizer_update_impl(BatchSizer::Search(256), 16, BatchSizer::Search(512));
-        test_batch_sizer_update_impl(BatchSizer::Search(1024), 1, BatchSizer::Search(2048));
-        test_batch_sizer_update_impl(BatchSizer::Search(1024), 16, BatchSizer::Search(2048));
+    fn test_next_batch_size_growth_limit() {
+        test_next_batch_size_impl(1000, 0, 2000);
+        test_next_batch_size_impl(1000, 1, 2000);
+        test_next_batch_size_impl(1000, 6, 2000);
     }
 
     #[test]
-    fn test_batch_sizer_end_of_search_phase() {
-        test_batch_sizer_update_impl(BatchSizer::Search(1024), 17, BatchSizer::Adapt(512));
-        test_batch_sizer_update_impl(BatchSizer::Search(1024), 1000, BatchSizer::Adapt(512));
-        test_batch_sizer_update_impl(BatchSizer::Search(256), 17, BatchSizer::Adapt(256));
-        test_batch_sizer_update_impl(BatchSizer::Search(1 << 31), 1, BatchSizer::Adapt(1 << 31));
-        test_batch_sizer_update_impl(BatchSizer::Search(1 << 31), 17, BatchSizer::Adapt(1 << 30));
+    fn test_next_batch_size_limits() {
+        test_next_batch_size_impl(1000, 64, 256);
+        test_next_batch_size_impl(256, 1000, 256);
+        test_next_batch_size_impl(1 << 30, 0, 1 << 31);
+        test_next_batch_size_impl(1 << 31, 0, 1 << 31);
+    }
+
+    /// The target is 50% of 10 ms, i.e. 5 ms, and batch sizes range from 300 to 1000.
+    #[test]
+    fn test_next_batch_size_with_options() {
+        let options = make_options(10, 50, 300, 1000, 2);
+        test_next_batch_size_with_options_impl(&options, 400, 0, 800);
+        test_next_batch_size_with_options_impl(&options, 600, 1, 1000);
+        test_next_batch_size_with_options_impl(&options, 500, 4, 625);
+        test_next_batch_size_with_options_impl(&options, 800, 4, 1000);
+        test_next_batch_size_with_options_impl(&options, 600, 5, 600);
+        test_next_batch_size_with_options_impl(&options, 600, 10, 300);
+        test_next_batch_size_with_options_impl(&options, 600, 20, 300);
     }
 
     #[test]
-    fn test_batch_sizer_adapt_phase() {
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1024), 0, BatchSizer::Adapt(2048));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1024), 4, BatchSizer::Adapt(1792));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 8, BatchSizer::Adapt(1500));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 12, BatchSizer::Adapt(1250));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 16, BatchSizer::Adapt(1000));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 20, BatchSizer::Adapt(800));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 32, BatchSizer::Adapt(500));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(10000), 160, BatchSizer::Adapt(1000));
+    fn test_next_batch_size_with_full_target() {
+        let options = make_options(16, 100, 256, 1 << 31, 2);
+        test_next_batch_size_with_options_impl(&options, 1000, 8, 2000);
+        test_next_batch_size_with_options_impl(&options, 1000, 16, 1000);
+        test_next_batch_size_with_options_impl(&options, 1000, 20, 800);
     }
 
     #[test]
-    fn test_batch_sizer_adapt_phase_limits() {
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1000), 160, BatchSizer::Adapt(256));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(256), 1000, BatchSizer::Adapt(256));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1 << 30), 0, BatchSizer::Adapt(1 << 31));
-        test_batch_sizer_update_impl(BatchSizer::Adapt(1 << 31), 0, BatchSizer::Adapt(1 << 31));
+    fn test_next_batch_size_with_higher_growth_limit() {
+        let options = make_options(16, 80, 256, 1 << 31, 4);
+        test_next_batch_size_with_options_impl(&options, 1000, 0, 4000);
+        test_next_batch_size_with_options_impl(&options, 1000, 1, 4000);
+        test_next_batch_size_with_options_impl(&options, 1000, 4, 3200);
+        test_next_batch_size_with_options_impl(&options, 1000, 32, 400);
     }
 
     #[test]
-    fn test_batch_sizer_with_options() {
-        let options = Options {
-            max_gpu_stall_millis: 10,
-            initial_batch_size: 300,
-            max_batch_size: 1000,
-        };
-        let sizer = BatchSizer::Search(300);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 10, BatchSizer::Search(600));
-        let sizer = BatchSizer::Search(600);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 10, BatchSizer::Search(1000));
-        test_batch_sizer_update_with_options_impl(&options, sizer, 11, BatchSizer::Adapt(300));
-        let sizer = BatchSizer::Search(1000);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 10, BatchSizer::Adapt(1000));
-        let sizer = BatchSizer::Adapt(600);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 5, BatchSizer::Adapt(900));
-        let sizer = BatchSizer::Adapt(800);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 5, BatchSizer::Adapt(1000));
-        let sizer = BatchSizer::Adapt(400);
-        test_batch_sizer_update_with_options_impl(&options, sizer, 20, BatchSizer::Adapt(300));
+    fn test_next_batch_size_without_growth() {
+        let options = make_options(16, 80, 256, 1 << 31, 1);
+        test_next_batch_size_with_options_impl(&options, 1000, 0, 1000);
+        test_next_batch_size_with_options_impl(&options, 1000, 8, 1000);
+        test_next_batch_size_with_options_impl(&options, 1000, 32, 400);
     }
 
     #[test]
@@ -1046,18 +1023,30 @@ seed[i] = inputs[8u + i];
     }
 
     #[test]
-    fn test_grinder_remembers_batch_sizer() {
+    fn test_grinder_initial_batch_size() {
+        let options = Options {
+            min_batch_size: 1000,
+            ..Default::default()
+        };
+        let grinder = block_on(Sha2GpuGrinder::new(options)).unwrap();
+        assert_eq!(grinder.batch_size(), 1000);
+    }
+
+    #[test]
+    fn test_grinder_remembers_batch_size() {
         let grinder = block_on(Sha2GpuGrinder::new(Options::default())).unwrap();
         block_on(grinder.grind_nonce(dst(), seed(), 16)).unwrap();
-        assert_ne!(grinder.batch_sizer(), BatchSizer::new(&Options::default()));
+        assert_ne!(grinder.batch_size(), 256);
     }
 
     #[test]
     fn test_grind_nonce_with_options() {
         let options = Options {
             max_gpu_stall_millis: 16,
-            initial_batch_size: 1,
+            target_gpu_stall_percent: 80,
+            min_batch_size: 1,
             max_batch_size: 100,
+            max_batch_growth: 2,
         };
         let grinder = block_on(Sha2GpuGrinder::new(options)).unwrap();
         test_grind_nonce_impl(&grinder, 12, 2101);
@@ -1066,7 +1055,7 @@ seed[i] = inputs[8u + i];
     #[test]
     fn test_grinder_with_invalid_options() {
         let options = Options {
-            initial_batch_size: 0,
+            min_batch_size: 0,
             ..Default::default()
         };
         assert!(block_on(Sha2GpuGrinder::new(options)).is_err());
