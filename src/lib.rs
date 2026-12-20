@@ -18,9 +18,11 @@ pub mod gpu;
 
 mod deep;
 mod merkle;
+mod pcs;
 mod utils;
 
 pub mod fri;
 pub mod hash;
 
 pub use deep::*;
+pub use pcs::*;

@@ -1,10 +1,26 @@
+//! [`Grinder`]s that search for proof-of-work nonces on the GPU, with [`wgpu`].
+//!
+//! Every hash backend has its own GPU grinder, [`Sha2GpuGrinder`] and [`Keccak256GpuGrinder`].
+//!
+//! Opening the GPU and compiling the search shader takes a while, so a grinder is meant to be
+//! created once and kept for all the proofs to make. Every search has its own buffers, so several
+//! searches can also run on the same grinder at the same time, sharing the GPU. GPU grinders are
+//! `Send` and `Sync` on native platforms, but not on the web, where the GPU objects aren't.
+//!
+//! The search runs in batches so that it doesn't keep the GPU busy for more than a few milliseconds
+//! at a time, starting with a small batch and adapting its size to the speed of the GPU (see
+//! [`Options`]). A grinder remembers the size it adapted to, so that only its first search starts
+//! small.
+//!
+//! Only available with the `gpu` feature.
+
+use crate::pcs::{GrindNonceFuture, Grinder};
 use crate::utils;
 use anyhow::{Context, Result, anyhow};
 use primitive_types::{H256, U256};
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::RangeInclusive;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use web_time::Instant;
@@ -26,19 +42,7 @@ const GRIND_SHADER: &str = include_str!("grind.wgsl");
 /// The size of the `Params` of the search shader, in bytes.
 const PARAMS_SIZE: usize = 80;
 
-/// The future returned by [`GpuGrinder::grind_nonce`].
-///
-/// It's `Send` on native platforms, but not on the web, where the GPU objects aren't `Send`.
-#[cfg(not(target_family = "wasm"))]
-pub type GrindNonceFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<u64>>> + Send + 'a>>;
-
-/// The future returned by [`GpuGrinder::grind_nonce`].
-///
-/// It's `Send` on native platforms, but not on the web, where the GPU objects aren't `Send`.
-#[cfg(target_family = "wasm")]
-pub type GrindNonceFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<u64>>> + 'a>>;
-
-/// [`GpuGrinder`] settings.
+/// Settings of the GPU grinders ([`Sha2GpuGrinder`] and [`Keccak256GpuGrinder`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The longest time, in milliseconds, that a batch should keep the GPU busy.
@@ -141,48 +145,17 @@ impl Options {
     }
 }
 
-/// Searches for proof-of-work nonces on the GPU.
-///
-/// Every hash backend has its own grinder, e.g. [`Sha2GpuGrinder`] and [`Keccak256GpuGrinder`].
-///
-/// Opening the GPU and compiling the search shader takes a while, so a grinder is meant to be
-/// created once and kept for all the proofs to make. Every search has its own buffers, so several
-/// searches can also run on the same grinder at the same time, sharing the GPU. Grinders are `Send`
-/// and `Sync` on native platforms, but not on the web, where the GPU objects aren't.
-///
-/// The search runs in batches so that it doesn't keep the GPU busy for more than a few milliseconds
-/// at a time, starting with a small batch and adapting its size to the speed of the GPU. A grinder
-/// remembers the size it adapted to, so that only its first search starts small.
-///
-/// Only available with the `gpu` feature.
-pub trait GpuGrinder: Debug + wgpu::WasmNotSendSync {
-    /// Carries out the search for a nonce that satisfies the requirement of `grinding_bits` leading
-    /// zero bits. Returns `None` if none of the 2^64 nonces do.
-    ///
-    /// The proof-of-work hash of a nonce is
-    /// [`hash_transcript(dst, &[seed, nonce])`](`crate::hash::Hasher::hash_transcript`), with the
-    /// nonce encoded as a 256-bit big-endian integer and the hash read as a 256-bit big-endian
-    /// integer, so the result is the same as that of a sequential search on the CPU. The grinders
-    /// of this crate also check the result on the CPU before returning it.
-    ///
-    /// The result is a future because in browsers the GPU can only be awaited; native callers can
-    /// block on it with any executor.
-    ///
-    /// Returns an error if `grinding_bits` exceeds 256 or if the GPU fails.
-    fn grind_nonce(&self, dst: H256, seed: H256, grinding_bits: usize) -> GrindNonceFuture<'_>;
-}
-
-/// The [`GpuGrinder`] of the [SHA2 hash backend](`crate::hash::Sha2Hash`).
+/// The GPU [`Grinder`] of the [SHA2 hash backend](`crate::hash::Sha2Hash`).
 ///
 /// Create it with `Sha2GpuGrinder::new(options)`, or with
 /// [`Hasher::gpu_grinder`](`crate::hash::Hasher::gpu_grinder`) without naming it.
-pub type Sha2GpuGrinder = internal::GpuGrinderImpl<sha2::Sha256>;
+pub type Sha2GpuGrinder = internal::GpuGrinder<sha2::Sha256>;
 
-/// The [`GpuGrinder`] of the [Keccak-256 hash backend](`crate::hash::Keccak256Hash`).
+/// The GPU [`Grinder`] of the [Keccak-256 hash backend](`crate::hash::Keccak256Hash`).
 ///
 /// Create it with `Keccak256GpuGrinder::new(options)`, or with
 /// [`Hasher::gpu_grinder`](`crate::hash::Hasher::gpu_grinder`) without naming it.
-pub type Keccak256GpuGrinder = internal::GpuGrinderImpl<sha3::Keccak256>;
+pub type Keccak256GpuGrinder = internal::GpuGrinder<sha3::Keccak256>;
 
 /// A GPU device and its queue.
 #[derive(Debug)]
@@ -363,9 +336,9 @@ mod internal {
         const SHADER: &'static str = include_str!("keccak256.wgsl");
     }
 
-    /// The [`GpuGrinder`] of the proof-of-work hash computed with `H`.
+    /// The GPU [`Grinder`] of the proof-of-work hash computed with `H`.
     #[derive(Debug)]
-    pub struct GpuGrinderImpl<H: GpuHash> {
+    pub struct GpuGrinder<H: GpuHash> {
         gpu: Gpu,
         prepare_pipeline: wgpu::ComputePipeline,
         search_pipeline: wgpu::ComputePipeline,
@@ -374,7 +347,7 @@ mod internal {
         _hash: PhantomData<fn() -> H>,
     }
 
-    impl<H: GpuHash> GpuGrinderImpl<H> {
+    impl<H: GpuHash> GpuGrinder<H> {
         /// Opens the GPU and compiles the search shader.
         ///
         /// Returns an error if the `options` are invalid (see [`Options::validate`]) or if no GPU
@@ -473,7 +446,7 @@ mod internal {
             Ok((offset != NOT_FOUND).then_some(offset as usize))
         }
 
-        /// Like [`GpuGrinder::grind_nonce`], but only searches `nonces`, in order, in batches sized
+        /// Like [`Grinder::grind_nonce`], but only searches `nonces`, in order, in batches sized
         /// by [`Options::next_batch_size`].
         pub(super) async fn grind_nonce_in_range(
             &self,
@@ -529,7 +502,7 @@ mod internal {
         }
     }
 
-    impl<H: GpuHash> GpuGrinder for GpuGrinderImpl<H> {
+    impl<H: GpuHash> Grinder for GpuGrinder<H> {
         fn grind_nonce(&self, dst: H256, seed: H256, grinding_bits: usize) -> GrindNonceFuture<'_> {
             Box::pin(self.grind_nonce_in_range(dst, seed, grinding_bits, 0..=u64::MAX))
         }
@@ -541,7 +514,7 @@ mod tests {
     use super::*;
     use crate::hash::{Hasher, Keccak256Hash, Sha2Hash};
     use crate::utils::block_on;
-    use internal::{GpuGrinderImpl, GpuHash};
+    use internal::{GpuGrinder, GpuHash};
     use sha2::Digest;
     use starkom_bluesky::Scalar as BS;
     use std::str::FromStr;
@@ -941,7 +914,7 @@ fn main() {
         test_proof_of_work_hash_impl::<Keccak256Hash<BS>>(&harness, u64::MAX);
     }
 
-    fn test_grind_nonce_impl(grinder: &dyn GpuGrinder, grinding_bits: usize, expected: u64) {
+    fn test_grind_nonce_impl(grinder: &dyn Grinder, grinding_bits: usize, expected: u64) {
         assert_eq!(
             block_on(grinder.grind_nonce(dst(), seed(), grinding_bits)).unwrap(),
             Some(expected)
@@ -972,7 +945,7 @@ fn main() {
     }
 
     fn test_grind_nonce_in_range_impl<H: GpuHash>(
-        grinder: &GpuGrinderImpl<H>,
+        grinder: &GpuGrinder<H>,
         nonces: RangeInclusive<u64>,
         grinding_bits: usize,
         expected: Option<u64>,
@@ -1051,7 +1024,7 @@ fn main() {
 
     #[test]
     fn test_concurrent_grind_nonce() {
-        let grinder: Box<dyn GpuGrinder> =
+        let grinder: Box<dyn Grinder> =
             Box::new(block_on(Sha2GpuGrinder::new(Options::default())).unwrap());
         let (nonce1, nonce2) = std::thread::scope(|scope| {
             let search1 = scope.spawn(|| block_on(grinder.grind_nonce(dst(), seed(), 16)));

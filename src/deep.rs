@@ -1,6 +1,7 @@
 use crate::fri;
 use crate::hash::Hasher;
 use crate::merkle::{Proof as LeafProof, Tree};
+use crate::pcs::{GrindNonceFuture, Grinder, MAX_FRI_ROUNDS, PROOF_OF_WORK_BITS, Requirements};
 use crate::starkom::proto::pcs::v13 as proto;
 use crate::utils;
 use anyhow::{Context, Result, anyhow};
@@ -9,19 +10,9 @@ use prost_types::Any;
 use starkom_ff::{Field, Field256};
 use starkom_poly::Polynomial;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::marker::PhantomData;
-use std::sync::LazyLock;
-
-/// The number of bits of a proof-of-work hash, which is also the most leading zero bits it can
-/// have.
-pub const PROOF_OF_WORK_BITS: usize = 256;
-
-/// The largest valid value of [`Options::max_rounds`], which is also the value to use for no limit
-/// on the number of FRI rounds.
-///
-/// It's `2^32 - 1` on every platform, so that the same options are valid everywhere, e.g. on 64-bit
-/// platforms and on `wasm32` alike, even though `usize` has different sizes.
-pub const MAX_FRI_ROUNDS: usize = u32::MAX as usize;
+use std::sync::{Arc, LazyLock};
 
 /// Domain separator tag used by [`Committer::transcript_hash`].
 static TRANSCRIPT_DST: LazyLock<H256> =
@@ -77,7 +68,7 @@ pub fn num_queries(security_bits: usize, blowup_log2: usize, grinding_bits: usiz
 }
 
 /// The parameters of the DEEP-FRI protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// The proven degree bound, which must be a power of 2.
     ///
@@ -136,6 +127,15 @@ pub struct Options {
     /// because no hash can satisfy more. Values above [`security_bits`](`Self::security_bits`) are
     /// valid but save no further queries, because at least one query is always required.
     pub grinding_bits: usize,
+
+    /// The grinder that searches for the proof-of-work nonce (see
+    /// [`grinding_bits`](`Self::grinding_bits`)).
+    ///
+    /// Only provers use it, and it can be `None` if grinding is disabled (`grinding_bits == 0`).
+    /// The grinder isn't a protocol parameter: it can affect which valid nonce a proof has, but not
+    /// what a verifier accepts. So it isn't serialized, and the options of a [`Proof`] never have
+    /// one.
+    pub grinder: Option<Arc<dyn Grinder>>,
 }
 
 impl Options {
@@ -161,14 +161,26 @@ impl Options {
         fri::num_rounds(self.degree_bound, self.fold_rate, self.max_rounds)
     }
 
-    /// Returns true iff these options, typically those of a proof, are acceptable to a verifier
-    /// that expects `other`.
+    /// Returns the [`Requirements`] made of these options, i.e. those of a verifier that expects
+    /// exactly these protocol parameters (except for the FRI settings and the grinder, which are up
+    /// to the prover).
+    pub fn requirements(&self) -> Requirements {
+        Requirements {
+            degree_bound: self.degree_bound,
+            security_bits: self.security_bits,
+            blowup_log2: self.blowup_log2,
+            grinding_bits: self.grinding_bits,
+        }
+    }
+
+    /// Returns true iff these options, typically those of a proof, satisfy the `requirements` of
+    /// a verifier.
     ///
-    /// The degree bound, the security level, and the blowup factor must be equal to the expected
-    /// ones, the number of grinding bits must be greater than or equal to the expected one, and the
+    /// The degree bound, the security level, and the blowup factor must be equal to the required
+    /// ones, the number of grinding bits must be greater than or equal to the required one, and the
     /// fold rate and the maximum number of rounds can have any value.
     ///
-    /// The expected number of grinding bits is the minimum difficulty required by the verifier,
+    /// The required number of grinding bits is the minimum difficulty required by the verifier,
     /// while the number of grinding bits of a proof is the difficulty targeted by its prover. The
     /// proof of work must reach the target, and every `blowup_log2` bits of grinding above the
     /// minimum save two queries (see [`num_queries`]), so provers can trade grinding for smaller
@@ -177,55 +189,23 @@ impl Options {
     /// (see the zero-knowledge notes in the crate documentation), so it must be exact. The fold
     /// rate and the maximum number of rounds only affect the size of the proof and the cost of
     /// verifying it, so provers can choose them freely.
-    pub fn satisfies(&self, other: &Self) -> bool {
-        self.degree_bound == other.degree_bound
-            && self.security_bits == other.security_bits
-            && self.blowup_log2 == other.blowup_log2
-            && self.grinding_bits >= other.grinding_bits
+    pub fn satisfies(&self, requirements: &Requirements) -> bool {
+        self.degree_bound == requirements.degree_bound
+            && self.security_bits == requirements.security_bits
+            && self.blowup_log2 == requirements.blowup_log2
+            && self.grinding_bits >= requirements.grinding_bits
     }
 
     /// Checks that these options are valid for the field `F`, returning an error otherwise.
-    ///
-    /// The degree bound must be a power of 2, `blowup_log2` and `fold_rate` must be greater than 0,
-    /// the size of the extended evaluation domain must not exceed the 2-adicity of `F::BaseField`
-    /// and must fit in a `usize` (so it's less than 2^32 on 32-bit platforms), `max_rounds` must
-    /// not exceed [`MAX_FRI_ROUNDS`], and `grinding_bits` must not exceed [`PROOF_OF_WORK_BITS`].
-    /// `security_bits` can have any value.
     pub fn validate<F: Field>(&self) -> Result<()> {
-        if !self.degree_bound.is_power_of_two() {
-            return Err(anyhow!(
-                "invalid degree bound {} (not a power of two)",
-                self.degree_bound
-            ));
-        }
-        if self.blowup_log2 == 0 {
-            return Err(anyhow!("invalid blowup factor 2^0"));
-        }
+        self.requirements().validate::<F>()?;
         if self.fold_rate == 0 {
             return Err(anyhow!("invalid fold rate 0"));
-        }
-        let degree_bound_log2 = self.degree_bound.trailing_zeros() as usize;
-        let domain_size_log2 = degree_bound_log2
-            .checked_add(self.blowup_log2)
-            .context("invalid extended domain size (too large on this platform)")?;
-        if domain_size_log2 > F::BaseField::S {
-            return Err(anyhow!(
-                "invalid extended domain size 2^{{{}+{}}} (exceeds the 2-adicity of the field, {})",
-                degree_bound_log2,
-                self.blowup_log2,
-                F::BaseField::S
-            ));
         }
         if self.max_rounds > MAX_FRI_ROUNDS {
             return Err(anyhow!(
                 "invalid maximum number of rounds {} (exceeds {MAX_FRI_ROUNDS})",
                 self.max_rounds
-            ));
-        }
-        if self.grinding_bits > PROOF_OF_WORK_BITS {
-            return Err(anyhow!(
-                "invalid number of grinding bits {} (exceeds {PROOF_OF_WORK_BITS})",
-                self.grinding_bits
             ));
         }
         Ok(())
@@ -244,6 +224,43 @@ fn proof_of_work<F: Field256, H: Hasher<F>>(seed: H256, nonce: u64) -> H256 {
 /// `grinding_bits` leading zero bits.
 fn check_proof_of_work(pow: H256, grinding_bits: usize) -> bool {
     U256::from_big_endian(pow.as_bytes()).leading_zeros() as usize >= grinding_bits
+}
+
+/// A [`Grinder`] that searches for nonces sequentially on a single CPU core, with the hash
+/// backend `H`.
+pub struct CpuGrinder<F: Field256, H: Hasher<F>> {
+    _data: PhantomData<fn() -> (F, H)>,
+}
+
+impl<F: Field256, H: Hasher<F>> Debug for CpuGrinder<F, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpuGrinder").finish()
+    }
+}
+
+impl<F: Field256, H: Hasher<F>> Default for CpuGrinder<F, H> {
+    fn default() -> Self {
+        Self { _data: PhantomData }
+    }
+}
+
+impl<F: Field256, H: Hasher<F>> Grinder for CpuGrinder<F, H> {
+    fn grind_nonce(&self, dst: H256, seed: H256, grinding_bits: usize) -> GrindNonceFuture<'_> {
+        Box::pin(async move {
+            if grinding_bits > PROOF_OF_WORK_BITS {
+                return Err(anyhow!(
+                    "invalid number of grinding bits {grinding_bits} (exceeds {PROOF_OF_WORK_BITS})"
+                ));
+            }
+            for nonce in 0..=u64::MAX {
+                let pow = H::hash_transcript(dst, &[seed, utils::encode_u64(nonce)]);
+                if check_proof_of_work(pow, grinding_bits) {
+                    return Ok(Some(nonce));
+                }
+            }
+            Ok(None)
+        })
+    }
 }
 
 /// Derives the FRI query indices from a proof-of-work hash via Fiat-Shamir.
@@ -299,10 +316,10 @@ fn rlc<F: Field>(values: impl IntoIterator<Item = F>, alpha: F) -> F {
 /// and their claimed evaluations.
 ///
 /// The protocol parameters, provided in `options` are those declared by the proof, which the
-/// verifier checks against the expected ones separately using [`Options::satisfies`]. Binding them
-/// prevents a prover from changing them after seeing the challenges, e.g. declaring a number of
-/// grinding bits that matches the proof of work it found, or choosing some FRI settings that suit
-/// the query indices.
+/// verifier checks against its [`Requirements`] separately using [`Options::satisfies`]. Binding
+/// them prevents a prover from changing them after seeing the challenges, e.g. declaring a number
+/// of grinding bits that matches the proof of work it found, or choosing some FRI settings that
+/// suit the query indices.
 ///
 /// The size of the transcript is linear in the number of committed polynomials times the number of
 /// opened points. All Fiat-Shamir values of the DEEP layer, that is the challenges returned by
@@ -855,11 +872,11 @@ pub struct Proof<F: Field256, H: Hasher<F>> {
 impl<F: Field256, H: Hasher<F>> Proof<F, H> {
     /// Returns the protocol parameters used in the proof.
     ///
-    /// The prover chooses them, so [`Self::verify`] checks them against the ones expected by the
+    /// The prover chooses them, so [`Self::verify`] checks them against the [`Requirements`] of the
     /// verifier using [`Options::satisfies`]. The number of grinding bits is the prover's target:
     /// the number of queries is derived from it and the proof of work must reach it, and since all
     /// the parameters are bound into the Fiat-Shamir transcript the prover commits to them before
-    /// grinding, so a higher target than the expected one is as sound.
+    /// grinding, so a higher target than the required one is as sound.
     pub fn options(&self) -> &Options {
         &self.options
     }
@@ -882,8 +899,8 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
     /// [`Committer::add_base_batch`]), and their evaluations at the [opened points](`Self::points`)
     /// are the ones claimed by the proof.
     ///
-    /// `options` are the protocol parameters expected by the verifier, and they must come from a
-    /// trusted source (e.g. a verification key) rather than from the proof. The
+    /// `requirements` are the protocol parameters required by the verifier, and they must come from
+    /// a trusted source (e.g. a verification key) rather than from the proof. The
     /// [options of the proof](`Self::options`) must [satisfy](`Options::satisfies`) them, otherwise
     /// an error is returned.
     ///
@@ -901,10 +918,10 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
     ///
     /// NOTE: the proof proves the evaluations at whatever points it contains, so callers must check
     /// that the [opened points](`Self::points`) are the ones they expect.
-    pub fn verify(&self, options: &Options, commitment: &Commitment<F, H>) -> Result<()> {
-        if !self.options.satisfies(options) {
+    pub fn verify(&self, requirements: &Requirements, commitment: &Commitment<F, H>) -> Result<()> {
+        if !self.options.satisfies(requirements) {
             return Err(anyhow!(
-                "the options of the proof ({:?}) don't satisfy the expected ones ({options:?})",
+                "the options of the proof ({:?}) don't satisfy the requirements ({requirements:?})",
                 self.options
             ));
         }
@@ -1093,11 +1110,11 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
             fold_rate: proto.fold_rate as usize,
             max_rounds: proto.max_rounds as usize,
             grinding_bits: proto.grinding_bits as usize,
+            grinder: None,
         };
         options.validate::<F>()?;
 
         Ok(Self {
-            options,
             nonce: proto.nonce,
             points: proto
                 .points
@@ -1151,6 +1168,7 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
                     )
                 })
                 .collect::<Result<_>>()?,
+            options,
         })
     }
 }
@@ -1190,17 +1208,32 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
         self.batches[index].root_hash()
     }
 
-    /// Carries out an exhaustive search for a valid nonce, stopping when one is found.
+    /// Grinds a proof-of-work nonce with the grinder of the options, returning the nonce and its
+    /// proof-of-work hash.
     ///
-    /// This is our proof-of-work algorithm.
-    fn grind_nonce(&self, seed: H256) -> (u64, H256) {
-        for nonce in 0..=u64::MAX {
-            let pow = proof_of_work::<F, H>(seed, nonce);
-            if check_proof_of_work(pow, self.options.grinding_bits) {
-                return (nonce, pow);
-            }
+    /// Without grinding (`grinding_bits == 0`) every nonce is valid, so this returns nonce 0
+    /// without using the grinder. The result of the grinder is checked, because grinders can be
+    /// provided by the user.
+    async fn grind_nonce(&self, seed: H256) -> Result<(u64, H256)> {
+        let grinding_bits = self.options.grinding_bits;
+        let nonce = if grinding_bits == 0 {
+            0
+        } else {
+            let grinder = self
+                .options
+                .grinder
+                .as_ref()
+                .context("grinding is enabled but there's no grinder")?;
+            grinder
+                .grind_nonce(*POW_DST, seed, grinding_bits)
+                .await?
+                .context("no valid proof-of-work nonce found")?
+        };
+        let pow = proof_of_work::<F, H>(seed, nonce);
+        if !check_proof_of_work(pow, grinding_bits) {
+            return Err(anyhow!("the grinder found an invalid nonce {nonce}"));
         }
-        panic!("no valid proof-of-work nonce found");
+        Ok((nonce, pow))
     }
 
     /// Makes a DEEP-FRI proof opening the committed polynomials at the given points.
@@ -1216,11 +1249,13 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
     /// positions of the extended domain), so a commitment that must be zero-knowledge must be
     /// opened only once.
     ///
-    /// This includes grinding a proof-of-work nonce, which takes
-    /// 2^[`grinding_bits`](`Options::grinding_bits`) hash evaluations on average.
+    /// This includes grinding a proof-of-work nonce with the [grinder](`Options::grinder`) of the
+    /// options, which takes 2^[`grinding_bits`](`Options::grinding_bits`) hash evaluations on
+    /// average.
     ///
-    /// Panics if any of the points lies inside the evaluation domain.
-    pub async fn prove(&self, points: BTreeSet<F>) -> Proof<F, H> {
+    /// Returns an error if grinding is enabled but the options have no grinder, or if the grinder
+    /// fails. Panics if any of the points lies inside the evaluation domain.
+    pub async fn prove(&self, points: BTreeSet<F>) -> Result<Proof<F, H>> {
         check_points_off_domain(points.iter().copied(), self.options.extended_domain_size())
             .unwrap();
 
@@ -1267,7 +1302,7 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
         let fri_commitment = fri_prover.commit();
 
         let seed = query_seed::<F, H>(transcript_hash, &fri_commitment);
-        let (nonce, pow) = self.grind_nonce(seed);
+        let (nonce, pow) = self.grind_nonce(seed).await?;
         let indices = get_query_indices::<F, H>(pow, &self.options);
         let openings = indices
             .iter()
@@ -1282,14 +1317,17 @@ impl<F: Field256, H: Hasher<F>> Prover<F, H> {
             .iter()
             .map(|&index| fri_prover.query(index))
             .collect();
-        Proof {
-            options: self.options,
+        Ok(Proof {
+            options: Options {
+                grinder: None,
+                ..self.options.clone()
+            },
             nonce,
             points,
             fri_commitment,
             openings,
             queries,
-        }
+        })
     }
 }
 
@@ -1333,13 +1371,22 @@ mod tests {
 
     /// Builds a committer for the given batches of polynomials, adding them in order. Every batch
     /// is over the base field iff the corresponding flag in `base_fields` is set.
-    fn make_mixed_committer<F: Field256, H: Hasher<F>>(
+    ///
+    /// Unless `options` have a grinder, the committer grinds with a [`CpuGrinder`] of `F` and `H`.
+    fn make_mixed_committer<F: Field256 + 'static, H: Hasher<F> + 'static>(
         options: Options,
         batches: &[&[&[u64]]],
         base_fields: &[bool],
     ) -> Committer<F, H> {
         assert_eq!(batches.len(), base_fields.len());
-        let mut committer = Committer::new(options);
+        let grinder = options
+            .grinder
+            .clone()
+            .unwrap_or_else(|| Arc::new(CpuGrinder::<F, H>::default()));
+        let mut committer = Committer::new(Options {
+            grinder: Some(grinder),
+            ..options
+        });
         for (batch, &base_field) in batches.iter().zip(base_fields) {
             if base_field {
                 committer.add_base_batch(make_batch(batch));
@@ -1352,7 +1399,7 @@ mod tests {
 
     /// Builds a committer for the given batches of polynomials over `F` (rather than over its base
     /// field), adding them in order.
-    fn make_committer<F: Field256, H: Hasher<F>>(
+    fn make_committer<F: Field256 + 'static, H: Hasher<F> + 'static>(
         options: Options,
         batches: &[&[&[u64]]],
     ) -> Committer<F, H> {
@@ -1367,6 +1414,7 @@ mod tests {
         fold_rate: 1,
         max_rounds: MAX_FRI_ROUNDS,
         grinding_bits: 0,
+        grinder: None,
     };
 
     /// Same as [`OPTIONS`] but with grinding.
@@ -1393,7 +1441,7 @@ mod tests {
     fn sample_proof(options: Options) -> SampleProof<BS> {
         let committer = make_committer(options, &SAMPLE_BATCHES);
         let (commitment, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         (commitment, proof)
     }
 
@@ -1406,7 +1454,7 @@ mod tests {
     fn sample_mixed_proof() -> SampleProof<GL4> {
         let committer = make_mixed_committer(OPTIONS, &SAMPLE_BATCHES, &MIXED_BASE_FIELDS);
         let (commitment, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         (commitment, proof)
     }
 
@@ -1545,6 +1593,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 20,
+            grinder: None,
         };
         assert_eq!(options.extended_domain_size(), 1 << 18);
     }
@@ -1558,6 +1607,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 0,
+            grinder: None,
         };
         assert_eq!(options.num_queries(), 43);
     }
@@ -1571,6 +1621,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 20,
+            grinder: None,
         };
         assert_eq!(options.num_queries(), 37);
     }
@@ -1583,6 +1634,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits,
+            grinder: None,
         };
         assert_eq!(options.num_queries(), expected);
     }
@@ -1608,6 +1660,7 @@ mod tests {
             fold_rate,
             max_rounds,
             grinding_bits: 20,
+            grinder: None,
         };
         assert_eq!(options.num_rounds(), expected);
     }
@@ -1643,6 +1696,7 @@ mod tests {
             fold_rate,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits,
+            grinder: None,
         };
         let result = options.validate::<F>();
         assert!(result.is_ok());
@@ -1661,6 +1715,7 @@ mod tests {
             fold_rate,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits,
+            grinder: None,
         };
         let result = options.validate::<F>();
         assert!(result.is_err());
@@ -1766,7 +1821,30 @@ mod tests {
         test_invalid_options_impl::<GL4>(4, 2, 1, usize::MAX);
     }
 
-    /// The protocol parameters expected by the verifier in the `Options::satisfies` tests.
+    #[test]
+    fn test_options_requirements() {
+        assert_eq!(
+            OPTIONS.requirements(),
+            Requirements {
+                degree_bound: 4,
+                security_bits: 128,
+                blowup_log2: 2,
+                grinding_bits: 0,
+            }
+        );
+        assert_eq!(
+            GROUND_OPTIONS.requirements(),
+            Requirements {
+                degree_bound: 4,
+                security_bits: 128,
+                blowup_log2: 2,
+                grinding_bits: 8,
+            }
+        );
+    }
+
+    /// The protocol parameters whose requirements the verifier has in the `Options::satisfies`
+    /// tests (see [`Options::requirements`]).
     const EXPECTED_OPTIONS: Options = Options {
         degree_bound: 4096,
         security_bits: 128,
@@ -1774,11 +1852,12 @@ mod tests {
         fold_rate: 3,
         max_rounds: 2,
         grinding_bits: 20,
+        grinder: None,
     };
 
     #[test]
     fn test_equal_options_satisfy() {
-        assert!(EXPECTED_OPTIONS.satisfies(&EXPECTED_OPTIONS));
+        assert!(EXPECTED_OPTIONS.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1787,7 +1866,7 @@ mod tests {
             grinding_bits: 21,
             ..EXPECTED_OPTIONS
         };
-        assert!(options.satisfies(&EXPECTED_OPTIONS));
+        assert!(options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1796,7 +1875,7 @@ mod tests {
             grinding_bits: PROOF_OF_WORK_BITS,
             ..EXPECTED_OPTIONS
         };
-        assert!(options.satisfies(&EXPECTED_OPTIONS));
+        assert!(options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1805,7 +1884,7 @@ mod tests {
             grinding_bits: 19,
             ..EXPECTED_OPTIONS
         };
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1814,7 +1893,7 @@ mod tests {
             grinding_bits: 0,
             ..EXPECTED_OPTIONS
         };
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1823,7 +1902,7 @@ mod tests {
             security_bits: 256,
             ..EXPECTED_OPTIONS
         };
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1832,7 +1911,7 @@ mod tests {
             security_bits: 127,
             ..EXPECTED_OPTIONS
         };
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     #[test]
@@ -1842,30 +1921,30 @@ mod tests {
             grinding_bits: 21,
             ..EXPECTED_OPTIONS
         };
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
     }
 
     /// Checks that `options` don't satisfy [`EXPECTED_OPTIONS`], even with more grinding bits.
     fn test_options_dont_satisfy_impl(options: Options) {
-        assert!(!options.satisfies(&EXPECTED_OPTIONS));
+        assert!(!options.satisfies(&EXPECTED_OPTIONS.requirements()));
         assert!(
             !Options {
                 grinding_bits: 21,
                 ..options
             }
-            .satisfies(&EXPECTED_OPTIONS)
+            .satisfies(&EXPECTED_OPTIONS.requirements())
         );
     }
 
     /// Checks that `options` satisfy [`EXPECTED_OPTIONS`], also with more grinding bits.
     fn test_options_satisfy_impl(options: Options) {
-        assert!(options.satisfies(&EXPECTED_OPTIONS));
+        assert!(options.satisfies(&EXPECTED_OPTIONS.requirements()));
         assert!(
             Options {
                 grinding_bits: 21,
                 ..options
             }
-            .satisfies(&EXPECTED_OPTIONS)
+            .satisfies(&EXPECTED_OPTIONS.requirements())
         );
     }
 
@@ -1991,6 +2070,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 104,
+            grinder: None,
         };
         let indices = get_query_indices::<BS, Sha2Hash<BS>>(H256::repeat_byte(0x34), &options);
         assert_eq!(indices, [40, 44, 29, 17, 4, 46, 49, 60, 24, 56, 30, 12, 44]);
@@ -2031,6 +2111,7 @@ mod tests {
         fold_rate: 1,
         max_rounds: 1,
         grinding_bits: 8,
+        grinder: None,
     };
 
     /// The Merkle roots of the committed polynomials used to test the Fiat-Shamir transcript.
@@ -2193,6 +2274,7 @@ mod tests {
             fold_rate: 1,
             max_rounds: MAX_FRI_ROUNDS,
             grinding_bits: 0,
+            grinder: None,
         });
     }
 
@@ -2202,10 +2284,21 @@ mod tests {
         Committer::<BS, Sha2Hash<BS>>::new(OPTIONS).commit();
     }
 
+    /// Checks that `options` have the same protocol parameters as `expected`, i.e. all the same
+    /// fields except the grinder.
+    fn assert_same_protocol_parameters(options: &Options, expected: &Options) {
+        assert_eq!(options.degree_bound, expected.degree_bound);
+        assert_eq!(options.security_bits, expected.security_bits);
+        assert_eq!(options.blowup_log2, expected.blowup_log2);
+        assert_eq!(options.fold_rate, expected.fold_rate);
+        assert_eq!(options.max_rounds, expected.max_rounds);
+        assert_eq!(options.grinding_bits, expected.grinding_bits);
+    }
+
     #[test]
     fn test_committer_options() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
-        assert_eq!(*committer.options(), OPTIONS);
+        assert_same_protocol_parameters(committer.options(), &OPTIONS);
     }
 
     #[test]
@@ -2561,7 +2654,7 @@ mod tests {
     fn test_prover_options() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        assert_eq!(*prover.options(), OPTIONS);
+        assert_same_protocol_parameters(prover.options(), &OPTIONS);
     }
 
     #[test]
@@ -2598,14 +2691,14 @@ mod tests {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
         let z = Polynomial::<BS>::coset_element2(3, OPTIONS.extended_domain_size());
-        block_on(prover.prove(BTreeSet::from([z])));
+        block_on(prover.prove(BTreeSet::from([z]))).unwrap();
     }
 
     #[test]
     fn test_proof_points() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(
             *proof.points(),
             BTreeMap::from([
@@ -2664,7 +2757,7 @@ mod tests {
         );
         let (_, prover) = committer.commit();
         let z = GL4::from_base_coordinates(&[1u32, 2, 3, 4].map(GL::from));
-        let proof = block_on(prover.prove(BTreeSet::from([z])));
+        let proof = block_on(prover.prove(BTreeSet::from([z]))).unwrap();
         assert_eq!(
             proof.points()[&z],
             [
@@ -2679,8 +2772,8 @@ mod tests {
     fn test_proof_options() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
-        assert_eq!(*proof.options(), OPTIONS);
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
+        assert_same_protocol_parameters(proof.options(), &OPTIONS);
     }
 
     #[test]
@@ -2700,7 +2793,7 @@ mod tests {
     fn test_proof_fri_roots() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(
             proof.fri_commitment.roots(),
             [
@@ -2714,7 +2807,7 @@ mod tests {
     fn test_proof_folded_quotient() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(
             proof.fri_commitment.folded_polynomial().coefficients(),
             [parse::<BS>(
@@ -2727,7 +2820,7 @@ mod tests {
     fn test_proof_nonce_without_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(proof.nonce(), 0);
     }
 
@@ -2735,7 +2828,7 @@ mod tests {
     fn test_proof_nonce_with_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(GROUND_OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(proof.nonce(), 28);
     }
 
@@ -2743,7 +2836,7 @@ mod tests {
     fn test_proof_size_without_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(proof.openings.len(), 129);
         assert_eq!(proof.queries.len(), 129);
     }
@@ -2752,7 +2845,7 @@ mod tests {
     fn test_proof_size_with_grinding() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(GROUND_OPTIONS, &SAMPLE_BATCHES);
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         assert_eq!(proof.openings.len(), 121);
         assert_eq!(proof.queries.len(), 121);
     }
@@ -2764,7 +2857,7 @@ mod tests {
             ..OPTIONS
         };
         let (commitment, proof) = sample_proof(options);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert_eq!(proof.options().security_bits, security_bits);
         assert_eq!(proof.openings.len(), expected);
         assert_eq!(proof.queries.len(), expected);
@@ -2783,7 +2876,7 @@ mod tests {
         test_proof_num_queries_impl(256, 8, 249);
     }
 
-    fn test_honest_proof_impl<F: Field256, H: Hasher<F>>(
+    fn test_honest_proof_impl<F: Field256 + 'static, H: Hasher<F> + 'static>(
         batches: &[&[&[u64]]],
         base_fields: &[bool],
         points: &[u64],
@@ -2791,8 +2884,8 @@ mod tests {
     ) {
         let committer = make_mixed_committer::<F, H>(options, batches, base_fields);
         let (commitment, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(points)));
-        let result = proof.verify(&proof.options, &commitment);
+        let proof = block_on(prover.prove(make_points(points))).unwrap();
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -2802,19 +2895,35 @@ mod tests {
         points: &[u64],
         options: Options,
     ) {
-        test_honest_proof_impl::<BS, Sha2Hash<BS>>(batches, base_fields, points, options);
-        test_honest_proof_impl::<BS, Keccak256Hash<BS>>(batches, base_fields, points, options);
-        test_honest_proof_impl::<GL4, Sha2Hash<GL4>>(batches, base_fields, points, options);
-        test_honest_proof_impl::<GL4, Keccak256Hash<GL4>>(batches, base_fields, points, options);
-        test_honest_proof_impl::<KB8, Sha2Hash<KB8>>(batches, base_fields, points, options);
-        test_honest_proof_impl::<KB8, Keccak256Hash<KB8>>(batches, base_fields, points, options);
+        let options = &options;
+        test_honest_proof_impl::<BS, Sha2Hash<BS>>(batches, base_fields, points, options.clone());
+        test_honest_proof_impl::<BS, Keccak256Hash<BS>>(
+            batches,
+            base_fields,
+            points,
+            options.clone(),
+        );
+        test_honest_proof_impl::<GL4, Sha2Hash<GL4>>(batches, base_fields, points, options.clone());
+        test_honest_proof_impl::<GL4, Keccak256Hash<GL4>>(
+            batches,
+            base_fields,
+            points,
+            options.clone(),
+        );
+        test_honest_proof_impl::<KB8, Sha2Hash<KB8>>(batches, base_fields, points, options.clone());
+        test_honest_proof_impl::<KB8, Keccak256Hash<KB8>>(
+            batches,
+            base_fields,
+            points,
+            options.clone(),
+        );
     }
 
     /// Tests the given proof with every field and hash backend, committing all batches over the
     /// extension field and then all batches over the base field.
     fn test_honest_proof_with_options(batches: &[&[&[u64]]], points: &[u64], options: Options) {
         let num_batches = batches.len();
-        test_honest_proof_with_fields(batches, &vec![false; num_batches], points, options);
+        test_honest_proof_with_fields(batches, &vec![false; num_batches], points, options.clone());
         test_honest_proof_with_fields(batches, &vec![true; num_batches], points, options);
     }
 
@@ -2982,6 +3091,7 @@ mod tests {
                 fold_rate: 1,
                 max_rounds: MAX_FRI_ROUNDS,
                 grinding_bits: 0,
+                grinder: None,
             },
         );
         test_honest_proof_with_options(
@@ -3006,6 +3116,7 @@ mod tests {
                 fold_rate: 1,
                 max_rounds: MAX_FRI_ROUNDS,
                 grinding_bits: 0,
+                grinder: None,
             },
         );
         test_honest_proof_with_options(
@@ -3035,23 +3146,31 @@ mod tests {
     fn test_several_proofs_for_the_same_commitment() {
         let committer = make_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES);
         let (commitment, prover) = committer.commit();
-        let proof1 = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
-        let proof2 = block_on(prover.prove(make_points(&[789])));
-        assert!(proof1.verify(&proof1.options, &commitment).is_ok());
-        assert!(proof2.verify(&proof2.options, &commitment).is_ok());
+        let proof1 = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
+        let proof2 = block_on(prover.prove(make_points(&[789]))).unwrap();
+        assert!(
+            proof1
+                .verify(&proof1.options.requirements(), &commitment)
+                .is_ok()
+        );
+        assert!(
+            proof2
+                .verify(&proof2.options.requirements(), &commitment)
+                .is_ok()
+        );
     }
 
     #[test]
     fn test_accept_untampered_proof() {
         let (commitment, proof) = sample_proof(OPTIONS);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_accept_untampered_ground_proof() {
         let (commitment, proof) = sample_proof(GROUND_OPTIONS);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3151,7 +3270,7 @@ mod tests {
     fn test_reject_mismatched_max_rounds() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.options.max_rounds = 1;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3169,7 +3288,7 @@ mod tests {
         coefficients[1] += BS::ONE;
         proof.fri_commitment =
             fri::Commitment::new(vec![], Polynomial::with_coefficients(coefficients));
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3180,7 +3299,7 @@ mod tests {
         roots[1] = H256::repeat_byte(0x42);
         proof.fri_commitment =
             fri::Commitment::new(roots, proof.fri_commitment.folded_polynomial().clone());
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3188,7 +3307,7 @@ mod tests {
     fn test_reject_mismatched_fold_rate() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.options.fold_rate = 2;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3196,7 +3315,7 @@ mod tests {
     fn test_reject_mismatched_degree_bound() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.options.degree_bound *= 2;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3206,7 +3325,7 @@ mod tests {
         let values = proof.points[&BS::from_const(123)].clone();
         let z = Polynomial::<BS>::coset_element2(0, OPTIONS.extended_domain_size());
         proof.points = BTreeMap::from([(z, values)]);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3214,7 +3333,7 @@ mod tests {
     fn test_reject_tampered_evaluation() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.points.get_mut(&BS::from_const(123)).unwrap()[0] += BS::ONE;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3222,7 +3341,7 @@ mod tests {
     fn test_reject_no_points() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.points.clear();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3230,7 +3349,7 @@ mod tests {
     fn test_reject_missing_evaluation() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.points.get_mut(&BS::from_const(123)).unwrap().pop();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3242,7 +3361,7 @@ mod tests {
             .get_mut(&BS::from_const(123))
             .unwrap()
             .push(BS::ZERO);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3251,7 +3370,7 @@ mod tests {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         let values = proof.points[&BS::from_const(123)].clone();
         proof.points.insert(BS::from_const(789), values);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3261,7 +3380,7 @@ mod tests {
         let values = proof.points[&BS::from_const(123)].clone();
         let other_values = proof.points.insert(BS::from_const(456), values).unwrap();
         proof.points.insert(BS::from_const(123), other_values);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3276,7 +3395,7 @@ mod tests {
             ],
         );
         let (foreign, _) = committer.commit();
-        let result = proof.verify(&proof.options, &foreign);
+        let result = proof.verify(&proof.options.requirements(), &foreign);
         assert!(result.is_err());
     }
 
@@ -3285,7 +3404,7 @@ mod tests {
         let (mut commitment, proof) = sample_proof(OPTIONS);
         commitment.batches[0].num_polys = 1;
         commitment.batches[1].num_polys = 2;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3295,7 +3414,7 @@ mod tests {
     fn test_reject_base_batch_reported_as_extension() {
         let (mut commitment, proof) = sample_mixed_proof();
         commitment.batches[0].base_field = false;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3305,7 +3424,7 @@ mod tests {
     fn test_reject_extension_batch_reported_as_base() {
         let (mut commitment, proof) = sample_mixed_proof();
         commitment.batches[1].base_field = true;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3316,14 +3435,26 @@ mod tests {
         let committer =
             make_mixed_committer::<BS, Sha2Hash<BS>>(OPTIONS, &SAMPLE_BATCHES, &MIXED_BASE_FIELDS);
         let (commitment, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         let mut base_relabeled = commitment.clone();
         base_relabeled.batches[0].base_field = false;
         let mut extension_relabeled = commitment.clone();
         extension_relabeled.batches[1].base_field = true;
-        assert!(proof.verify(&proof.options, &commitment).is_ok());
-        assert!(proof.verify(&proof.options, &base_relabeled).is_err());
-        assert!(proof.verify(&proof.options, &extension_relabeled).is_err());
+        assert!(
+            proof
+                .verify(&proof.options.requirements(), &commitment)
+                .is_ok()
+        );
+        assert!(
+            proof
+                .verify(&proof.options.requirements(), &base_relabeled)
+                .is_err()
+        );
+        assert!(
+            proof
+                .verify(&proof.options.requirements(), &extension_relabeled)
+                .is_err()
+        );
     }
 
     #[test]
@@ -3332,7 +3463,7 @@ mod tests {
         let mut proto = proof.to_proto();
         proto.openings[3].proofs[0].leaf_values[1] = vec![42, 0, 0, 0, 0, 0, 0, 0];
         let proof = Proof::<GL4, Sha2Hash<GL4>>::from_proto(&proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3342,7 +3473,7 @@ mod tests {
         let mut proto = proof.to_proto();
         proto.openings[3].proofs[1].leaf_values[2] = vec![42, 0, 0, 0, 0, 0, 0, 0];
         let proof = Proof::<GL4, Sha2Hash<GL4>>::from_proto(&proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3350,7 +3481,7 @@ mod tests {
     fn test_reject_missing_query() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.queries.pop();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3358,7 +3489,7 @@ mod tests {
     fn test_reject_missing_openings() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.openings.pop();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3366,7 +3497,7 @@ mod tests {
     fn test_reject_missing_opening_within_query() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.openings[0].pop();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3374,7 +3505,7 @@ mod tests {
     fn test_reject_swapped_openings() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.openings.swap(0, 1);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3389,9 +3520,9 @@ mod tests {
             &[&[&[11, 22, 33, 44]]],
         );
         let (_, other_prover) = committer.commit();
-        let mut other_proof = block_on(other_prover.prove(make_points(&[123])));
+        let mut other_proof = block_on(other_prover.prove(make_points(&[123]))).unwrap();
         proof.openings[0][0] = other_proof.openings[0].remove(0);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3405,7 +3536,7 @@ mod tests {
             .merkle_path
             .extend(vec![vec![0; 32]; 64]);
         let proof = Proof::<BS, Sha2Hash<BS>>::from_proto(&proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3413,7 +3544,7 @@ mod tests {
     fn test_reject_invalid_nonce() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.nonce = find_nonce(&commitment, &proof, false);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3421,7 +3552,7 @@ mod tests {
     fn test_reject_other_valid_nonce() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.nonce = find_nonce(&commitment, &proof, true);
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3429,7 +3560,7 @@ mod tests {
     fn test_reject_overstated_grinding() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.options.grinding_bits = 128;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3437,7 +3568,7 @@ mod tests {
     fn test_reject_overstated_security_level() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.options.security_bits = 130;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3445,7 +3576,7 @@ mod tests {
     fn test_reject_understated_security_level() {
         let (commitment, mut proof) = sample_proof(OPTIONS);
         proof.options.security_bits = 126;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3453,7 +3584,7 @@ mod tests {
     fn test_reject_unsatisfiable_grinding() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.options.grinding_bits = 257;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3461,7 +3592,7 @@ mod tests {
     fn test_reject_maximum_grinding() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.options.grinding_bits = usize::MAX;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3493,7 +3624,7 @@ mod tests {
         assert_eq!(options.num_queries(), proof.options.num_queries());
         assert_eq!(options.num_rounds(), proof.options.num_rounds());
         proof.options = options;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3533,9 +3664,9 @@ mod tests {
     /// Makes an honest proof with `options`, which is valid on its own, and checks that a verifier
     /// expecting [`GROUND_OPTIONS`] rejects it.
     fn test_reject_unexpected_options_impl(options: Options) {
-        let (commitment, proof) = sample_proof(options);
-        assert!(proof.verify(&options, &commitment).is_ok());
-        let result = proof.verify(&GROUND_OPTIONS, &commitment);
+        let (commitment, proof) = sample_proof(options.clone());
+        assert!(proof.verify(&options.requirements(), &commitment).is_ok());
+        let result = proof.verify(&GROUND_OPTIONS.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3585,7 +3716,7 @@ mod tests {
     /// [`GROUND_OPTIONS`] accepts it.
     fn test_accept_compatible_options_impl(options: Options) {
         let (commitment, proof) = sample_proof(options);
-        let result = proof.verify(&GROUND_OPTIONS, &commitment);
+        let result = proof.verify(&GROUND_OPTIONS.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3617,7 +3748,7 @@ mod tests {
     fn test_reject_understated_grinding() {
         let (commitment, mut proof) = sample_proof(GROUND_OPTIONS);
         proof.options.grinding_bits = 0;
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3703,7 +3834,7 @@ mod tests {
         let proof_proto = proof.to_proto();
         let commitment = Commitment::<GL4, Sha2Hash<GL4>>::from_proto(&commitment_proto).unwrap();
         let proof = Proof::<GL4, Sha2Hash<GL4>>::from_proto(&proof_proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3715,7 +3846,7 @@ mod tests {
             &MIXED_BASE_FIELDS,
         );
         let (_, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         let proto = proof.to_proto();
         assert_eq!(proto.points[0].z.len(), 31);
         assert!(proto.points[0].v.iter().all(|value| value.len() == 31));
@@ -3742,13 +3873,13 @@ mod tests {
             &MIXED_BASE_FIELDS,
         );
         let (commitment, prover) = committer.commit();
-        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS)));
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
         let commitment_proto = commitment.to_proto();
         let proof_proto = proof.to_proto();
         let commitment =
             Commitment::<KB8, Keccak256Hash<KB8>>::from_proto(&commitment_proto).unwrap();
         let proof = Proof::<KB8, Keccak256Hash<KB8>>::from_proto(&proof_proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3768,7 +3899,7 @@ mod tests {
         let proof_proto = proof.to_proto();
         let commitment = Commitment::<BS, Sha2Hash<BS>>::from_proto(&commitment_proto).unwrap();
         let proof = Proof::<BS, Sha2Hash<BS>>::from_proto(&proof_proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3791,7 +3922,7 @@ mod tests {
         let proof_proto = proof.to_proto();
         let commitment = Commitment::<BS, Sha2Hash<BS>>::from_proto(&commitment_proto).unwrap();
         let proof = Proof::<BS, Sha2Hash<BS>>::from_proto(&proof_proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_ok());
     }
 
@@ -3915,7 +4046,7 @@ mod tests {
         let mut proto = proof.to_proto();
         proto.fri_roots.clear();
         let proof = Proof::<BS, Sha2Hash<BS>>::from_proto(&proto).unwrap();
-        let result = proof.verify(&proof.options, &commitment);
+        let result = proof.verify(&proof.options.requirements(), &commitment);
         assert!(result.is_err());
     }
 
@@ -3953,5 +4084,97 @@ mod tests {
         let proto = proof.to_proto();
         let result = Proof::<BS, Keccak256Hash<BS>>::from_proto(&proto);
         assert!(result.is_err());
+    }
+
+    fn pow_dst() -> H256 {
+        parse("0x3c8a5b1f9e2d47c6a0b3e8f1d2c4b5a69788e7d6c5b4a3928170f6e5d4c3b2a1")
+    }
+
+    fn pow_seed() -> H256 {
+        parse("0x9f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0")
+    }
+
+    fn test_cpu_grinder_impl<H: Hasher<BS> + 'static>(grinding_bits: usize, expected: u64) {
+        let grinder = CpuGrinder::<BS, H>::default();
+        let nonce = block_on(grinder.grind_nonce(pow_dst(), pow_seed(), grinding_bits)).unwrap();
+        assert_eq!(nonce, Some(expected));
+    }
+
+    #[test]
+    fn test_sha2_cpu_grinder() {
+        test_cpu_grinder_impl::<Sha2Hash<BS>>(0, 0);
+        test_cpu_grinder_impl::<Sha2Hash<BS>>(4, 39);
+        test_cpu_grinder_impl::<Sha2Hash<BS>>(8, 78);
+        test_cpu_grinder_impl::<Sha2Hash<BS>>(12, 2101);
+    }
+
+    #[test]
+    fn test_keccak256_cpu_grinder() {
+        test_cpu_grinder_impl::<Keccak256Hash<BS>>(0, 0);
+        test_cpu_grinder_impl::<Keccak256Hash<BS>>(4, 29);
+        test_cpu_grinder_impl::<Keccak256Hash<BS>>(8, 1499);
+        test_cpu_grinder_impl::<Keccak256Hash<BS>>(12, 2339);
+    }
+
+    #[test]
+    fn test_cpu_grinder_invalid_grinding_bits() {
+        let grinder = CpuGrinder::<BS, Sha2Hash<BS>>::default();
+        assert!(block_on(grinder.grind_nonce(pow_dst(), pow_seed(), 257)).is_err());
+    }
+
+    #[test]
+    fn test_proof_options_have_no_grinder() {
+        let (_, proof) = sample_proof(GROUND_OPTIONS);
+        assert!(proof.options().grinder.is_none());
+    }
+
+    /// Builds a committer for [`SAMPLE_BATCHES`] that uses exactly `options`, without adding a
+    /// grinder to them.
+    fn make_committer_without_default_grinder(options: Options) -> Committer<BS, Sha2Hash<BS>> {
+        let mut committer = Committer::new(options);
+        for batch in SAMPLE_BATCHES {
+            committer.add_batch(make_batch(batch));
+        }
+        committer
+    }
+
+    #[test]
+    fn test_prove_without_grinding_or_grinder() {
+        let (commitment, prover) = make_committer_without_default_grinder(OPTIONS).commit();
+        let proof = block_on(prover.prove(make_points(&SAMPLE_POINTS))).unwrap();
+        assert_eq!(proof.nonce(), 0);
+        assert!(proof.verify(&OPTIONS.requirements(), &commitment).is_ok());
+    }
+
+    #[test]
+    fn test_prove_with_grinding_but_no_grinder() {
+        let (_, prover) = make_committer_without_default_grinder(GROUND_OPTIONS).commit();
+        assert!(block_on(prover.prove(make_points(&SAMPLE_POINTS))).is_err());
+    }
+
+    #[test]
+    fn test_prove_with_grinder_of_other_hash_backend() {
+        let options = Options {
+            grinder: Some(Arc::new(CpuGrinder::<BS, Keccak256Hash<BS>>::default())),
+            ..GROUND_OPTIONS
+        };
+        let (_, prover) = make_committer_without_default_grinder(options).commit();
+        assert!(block_on(prover.prove(make_points(&SAMPLE_POINTS))).is_err());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn test_prove_with_gpu_grinder() {
+        let grinder = block_on(crate::gpu::Sha2GpuGrinder::new(Default::default())).unwrap();
+        let options = Options {
+            grinder: Some(Arc::new(grinder)),
+            ..GROUND_OPTIONS
+        };
+        let (commitment, proof) = sample_proof(options);
+        assert!(
+            proof
+                .verify(&GROUND_OPTIONS.requirements(), &commitment)
+                .is_ok()
+        );
     }
 }

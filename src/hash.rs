@@ -8,7 +8,7 @@ use std::fmt::Debug;
 use std::marker::PhantomData;
 
 #[cfg(feature = "gpu")]
-use crate::gpu::{self, GpuGrinder};
+use crate::{Grinder, gpu};
 
 utils::prost_name!(
     proto::Sha2HashBackend,
@@ -78,7 +78,7 @@ pub trait Hasher<F: Field256>: MerkleHasher {
         F::try_from_be_bytes(&challenge.to_big_endian()[32..]).unwrap()
     }
 
-    /// Opens the GPU and returns a [`GpuGrinder`] for the proof of work of this hash backend,
+    /// Opens the GPU and returns a [`Grinder`] for the proof of work of this hash backend,
     /// configured with `options`. Only available with the `gpu` feature.
     ///
     /// GPU grinders are stateless and can be reused across proofs, and since their initialization
@@ -90,7 +90,7 @@ pub trait Hasher<F: Field256>: MerkleHasher {
     #[cfg(feature = "gpu")]
     fn gpu_grinder(
         _options: gpu::Options,
-    ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend {
+    ) -> impl Future<Output = Result<Box<dyn Grinder>>> + wgpu::WasmNotSend {
         async { Err(anyhow!("this hash backend has no GPU grinder")) }
     }
 }
@@ -108,7 +108,7 @@ mod internal {
         #[cfg(feature = "gpu")]
         fn gpu_grinder(
             options: gpu::Options,
-        ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend;
+        ) -> impl Future<Output = Result<Box<dyn Grinder>>> + wgpu::WasmNotSend;
     }
 
     #[derive(Debug, Default)]
@@ -128,7 +128,7 @@ mod internal {
         }
 
         #[cfg(feature = "gpu")]
-        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn GpuGrinder>> {
+        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn Grinder>> {
             Ok(Box::new(gpu::Sha2GpuGrinder::new(options).await?))
         }
     }
@@ -150,7 +150,7 @@ mod internal {
         }
 
         #[cfg(feature = "gpu")]
-        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn GpuGrinder>> {
+        async fn gpu_grinder(options: gpu::Options) -> Result<Box<dyn Grinder>> {
             Ok(Box::new(gpu::Keccak256GpuGrinder::new(options).await?))
         }
     }
@@ -252,7 +252,7 @@ mod internal {
         #[cfg(feature = "gpu")]
         fn gpu_grinder(
             options: gpu::Options,
-        ) -> impl Future<Output = Result<Box<dyn GpuGrinder>>> + wgpu::WasmNotSend {
+        ) -> impl Future<Output = Result<Box<dyn Grinder>>> + wgpu::WasmNotSend {
             H::gpu_grinder(options)
         }
     }
