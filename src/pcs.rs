@@ -79,20 +79,37 @@ pub trait Grinder: Debug + WasmNotSendSync {
 /// [`Options::satisfies`](`crate::deep::Options::satisfies`)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Requirements {
-    /// The proven degree bound (see
-    /// [`Options::degree_bound`](`crate::deep::Options::degree_bound`)).
+    /// The proven degree bound, which must be a power of 2.
+    ///
+    /// Honest provers commit polynomials of degree strictly less than this value, but a valid proof
+    /// only guarantees a degree at most equal to it (see
+    /// [`Proof::verify`](`crate::deep::Proof::verify`)).
     pub degree_bound: usize,
 
-    /// The target security level in bits (see
-    /// [`Options::security_bits`](`crate::deep::Options::security_bits`)).
+    /// The target security level in bits.
+    ///
+    /// Every FRI query provides a little less than half of [`blowup_log2`](`Self::blowup_log2`)
+    /// bits of security and grinding provides [`grinding_bits`](`Self::grinding_bits`), so a proof
+    /// has the smallest number of queries that reaches this many bits (see
+    /// [`num_queries`](`crate::deep::num_queries`)). Any value is valid.
     pub security_bits: usize,
 
-    /// The base-2 logarithm of the blowup factor (see
-    /// [`Options::blowup_log2`](`crate::deep::Options::blowup_log2`)).
+    /// The base-2 logarithm of the blowup factor, which must be greater than 0.
+    ///
+    /// The extended evaluation domain has `degree_bound * 2^blowup_log2` elements and its size must
+    /// not exceed the 2-adicity of the base field.
     pub blowup_log2: usize,
 
-    /// The minimum number of grinding bits (see
-    /// [`Options::grinding_bits`](`crate::deep::Options::grinding_bits`)).
+    /// The number of grinding bits.
+    ///
+    /// The prover grinds a nonce whose proof-of-work hash has at least this many leading zero bits,
+    /// which takes `2^grinding_bits` hash evaluations on average. Every `blowup_log2` bits of
+    /// grinding save two FRI queries (see [`num_queries`](`crate::deep::num_queries`)). 0 disables
+    /// grinding.
+    ///
+    /// Must be at most [`PROOF_OF_WORK_BITS`], the number of bits of the proof-of-work hash,
+    /// because no hash can satisfy more. Values above [`security_bits`](`Self::security_bits`) are
+    /// valid but save no further queries, because at least one query is always required.
     pub grinding_bits: usize,
 }
 
