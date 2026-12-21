@@ -474,7 +474,7 @@ impl<F: Field256> BatchLeaves<F> {
         polynomials: &[Polynomial<G>],
         domain_size: usize,
         push: fn(&mut Vec<F::BaseField>, G),
-        visit: &mut dyn FnMut(usize, &[F::BaseField]),
+        visitor: &mut dyn FnMut(usize, &[F::BaseField]),
     ) {
         let degree_bounds: Vec<usize> = polynomials.iter().map(Polynomial::degree_bound).collect();
         let coset_size = degree_bounds
@@ -507,7 +507,7 @@ impl<F: Field256> BatchLeaves<F> {
                 for values in &evaluations {
                     push(&mut leaf, values[k]);
                 }
-                visit(coset + k * num_cosets, leaf.as_slice());
+                visitor(coset + k * num_cosets, leaf.as_slice());
             }
         }
     }
