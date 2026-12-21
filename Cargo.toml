@@ -27,7 +27,7 @@ prost-types = "0.14.6"
 sha2 = "0.11.3"
 sha3 = "0.12.0"
 starkom-ff = "5.0.4"
-starkom-poly = "4.6.5"
+starkom-poly = "4.6.6"
 starkom-poseidon = "5.2.1"
 starkom-poseidon2 = "7.1.4"
 web-time = { version = "1.1.0", optional = true }

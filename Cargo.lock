@@ -1400,9 +1400,9 @@ dependencies = [
 
 [[package]]
 name = "starkom-poly"
-version = "4.6.5"
+version = "4.6.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92e9f79aaa1a1fc084c1414b7de3a7d9ae58e0493f33877fd447cf7481f99182"
+checksum = "5e8ec4de97b7d58f114b9a759299d9061409b791b31895d780865f623e1f7887"
 dependencies = [
  "anyhow",
  "starkom-ff",
