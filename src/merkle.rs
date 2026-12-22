@@ -305,9 +305,9 @@ pub(crate) trait Leaves<F: Field256> {
     /// Returns the number of leaves N, a power of 2.
     fn num_leaves(&self) -> usize;
 
-    /// Calls `visitor` exactly once for every leaf, with the index and the values of the leaf, in
-    /// any order.
-    fn visit(&self, visitor: &mut dyn FnMut(usize, &[F::BaseField]));
+    /// Returns an iterator yielding the index and the values of every leaf exactly once, in any
+    /// order.
+    fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)>;
 
     /// Returns the values of the leaf at `index`, which must be less than N.
     fn leaf(&self, index: usize) -> Vec<F::BaseField>;
@@ -340,7 +340,9 @@ impl<F: Field256, L: Leaves<F>, H: Hasher<F>> Tree<F, L, H> {
         let n = leaves.num_leaves();
         assert!(n.is_power_of_two());
         let mut hashes = vec![H256::default(); n * 2 - 1];
-        leaves.visit(&mut |index, values| hashes[index] = K::hash(values));
+        for (index, values) in leaves.iter() {
+            hashes[index] = K::hash(values.as_slice());
+        }
         merklify::<H>(hashes.as_mut_slice(), n);
         Self {
             leaves,
@@ -430,10 +432,8 @@ mod tests {
             self.columns[0].len()
         }
 
-        fn visit(&self, visitor: &mut dyn FnMut(usize, &[F::BaseField])) {
-            for index in 0..self.num_leaves() {
-                visitor(index, self.leaf(index).as_slice());
-            }
+        fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)> {
+            (0..self.num_leaves()).map(|index| (index, self.leaf(index)))
         }
 
         fn leaf(&self, index: usize) -> Vec<F::BaseField> {

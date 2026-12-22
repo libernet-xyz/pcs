@@ -442,7 +442,7 @@ enum BatchPolynomials<F: Field256> {
 ///
 /// The leaves are `2^blowup_log2` times larger than the polynomials, so they're computed on demand
 /// rather than stored: building the tree evaluates the polynomials over one coset at a time (see
-/// [`BatchLeaves::visit_leaves`]), and a query evaluates them at a single point.
+/// [`BatchLeaves::iter_leaves`]), and a query evaluates them at a single point.
 #[derive(Debug, Clone)]
 struct BatchLeaves<F: Field256> {
     polynomials: BatchPolynomials<F>,
@@ -458,9 +458,9 @@ impl<F: Field256> BatchLeaves<F> {
         value.to_base_coordinates(&mut leaf[start..]);
     }
 
-    /// Calls `visit` with the index and the values of every leaf of a batch of `polynomials` over
-    /// the extended evaluation domain of size `domain_size`, each evaluation appended to the leaf
-    /// with `push`.
+    /// Returns an iterator yielding the index and the values of every leaf of a batch of
+    /// `polynomials` over the extended evaluation domain of size `domain_size`, each evaluation
+    /// appended to the leaf with `push`.
     ///
     /// The extended domain, made of the points `g * w^i` with `w` a generator of its subgroup, is
     /// split into the cosets of the subgroup of size M, the smallest power of 2 greater than or
@@ -470,12 +470,11 @@ impl<F: Field256> BatchLeaves<F> {
     /// coset is a size-M FFT of `P(g * w^j * X)`. All the cosets together take as long as
     /// evaluating the polynomials over the whole extended domain at once, but only one coset of
     /// evaluations is in memory at a time.
-    fn visit_leaves<G: Field + Mul<F::BaseField, Output = G>>(
+    fn iter_leaves<G: Field + Mul<F::BaseField, Output = G>>(
         polynomials: &[Polynomial<G>],
         domain_size: usize,
         push: fn(&mut Vec<F::BaseField>, G),
-        visitor: &mut dyn FnMut(usize, &[F::BaseField]),
-    ) {
+    ) -> impl Iterator<Item = (usize, Vec<F::BaseField>)> {
         let degree_bounds: Vec<usize> = polynomials.iter().map(Polynomial::degree_bound).collect();
         let coset_size = degree_bounds
             .iter()
@@ -485,8 +484,8 @@ impl<F: Field256> BatchLeaves<F> {
             .next_power_of_two();
         assert!(coset_size <= domain_size);
         let num_cosets = domain_size / coset_size;
-        let mut leaf = Vec::new();
-        for coset in 0..num_cosets {
+        let leaf_size = polynomials.len() * G::EXTENSION_DEGREE;
+        (0..num_cosets).flat_map(move |coset| {
             let shift = Polynomial::<F>::coset_element2(coset, domain_size);
             let evaluations: Vec<Vec<G>> = polynomials
                 .iter()
@@ -502,14 +501,14 @@ impl<F: Field256> BatchLeaves<F> {
                     Polynomial::with_coefficients(coefficients).decode2()
                 })
                 .collect();
-            for k in 0..coset_size {
-                leaf.clear();
+            (0..coset_size).map(move |k| {
+                let mut leaf = Vec::with_capacity(leaf_size);
                 for values in &evaluations {
                     push(&mut leaf, values[k]);
                 }
-                visitor(coset + k * num_cosets, leaf.as_slice());
-            }
-        }
+                (coset + k * num_cosets, leaf)
+            })
+        })
     }
 
     /// Returns the leaf at `x`, a point of the extended evaluation domain: the evaluations of
@@ -537,18 +536,20 @@ impl<F: Field256> Leaves<F> for BatchLeaves<F> {
         self.domain_size
     }
 
-    fn visit(&self, visitor: &mut dyn FnMut(usize, &[F::BaseField])) {
-        match &self.polynomials {
-            BatchPolynomials::Base(polynomials) => {
-                Self::visit_leaves(polynomials, self.domain_size, Vec::push, visitor)
-            }
-            BatchPolynomials::Extension(polynomials) => Self::visit_leaves(
-                polynomials,
-                self.domain_size,
-                Self::push_coordinates,
-                visitor,
-            ),
-        }
+    fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)> {
+        // The iterators of the two kinds of batches have different types.
+        let leaves: Box<dyn Iterator<Item = (usize, Vec<F::BaseField>)> + '_> =
+            match &self.polynomials {
+                BatchPolynomials::Base(polynomials) => {
+                    Box::new(Self::iter_leaves(polynomials, self.domain_size, Vec::push))
+                }
+                BatchPolynomials::Extension(polynomials) => Box::new(Self::iter_leaves(
+                    polynomials,
+                    self.domain_size,
+                    Self::push_coordinates,
+                )),
+            };
+        leaves
     }
 
     fn leaf(&self, index: usize) -> Vec<F::BaseField> {
@@ -2447,50 +2448,51 @@ mod tests {
         leaves
     }
 
-    /// Returns the indices and the values of all the leaves visited by [`Leaves::visit`], sorted
+    /// Returns the indices and the values of all the leaves yielded by [`Leaves::iter`], sorted
     /// by index.
-    fn visit_batch_leaves<F: Field256>(leaves: &BatchLeaves<F>) -> Vec<(usize, Vec<F::BaseField>)> {
-        let mut visited = Vec::new();
-        leaves.visit(&mut |index, leaf| visited.push((index, leaf.to_vec())));
-        visited.sort_by_key(|(index, _)| *index);
-        visited
+    fn collect_batch_leaves<F: Field256>(
+        leaves: &BatchLeaves<F>,
+    ) -> Vec<(usize, Vec<F::BaseField>)> {
+        let mut collected: Vec<(usize, Vec<F::BaseField>)> = leaves.iter().collect();
+        collected.sort_by_key(|(index, _)| *index);
+        collected
     }
 
-    fn test_visit_batch_leaves_impl<F: Field256>(
+    fn test_iterate_batch_leaves_impl<F: Field256>(
         batch: &[&[u64]],
         base_field: bool,
         domain_size: usize,
     ) {
         let leaves = make_batch_leaves::<F>(batch, base_field, domain_size);
-        let visited = visit_batch_leaves(&leaves);
+        let collected = collect_batch_leaves(&leaves);
         let expected: Vec<(usize, Vec<F::BaseField>)> =
             make_extended_leaves(&leaves.polynomials, domain_size)
                 .into_iter()
                 .enumerate()
                 .collect();
-        assert_eq!(visited, expected);
+        assert_eq!(collected, expected);
     }
 
     #[test]
-    fn test_visit_base_batch_leaves() {
-        test_visit_batch_leaves_impl::<BS>(SAMPLE_BATCHES[0], true, 16);
-        test_visit_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], true, 16);
-        test_visit_batch_leaves_impl::<KB8>(SAMPLE_BATCHES[0], true, 16);
-        test_visit_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], true, 64);
-        test_visit_batch_leaves_impl::<GL4>(UNEVEN_BATCH, true, 16);
-        test_visit_batch_leaves_impl::<GL4>(SMALL_BATCH, true, 16);
-        test_visit_batch_leaves_impl::<GL4>(CONSTANT_BATCH, true, 16);
+    fn test_iterate_base_batch_leaves() {
+        test_iterate_batch_leaves_impl::<BS>(SAMPLE_BATCHES[0], true, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], true, 16);
+        test_iterate_batch_leaves_impl::<KB8>(SAMPLE_BATCHES[0], true, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], true, 64);
+        test_iterate_batch_leaves_impl::<GL4>(UNEVEN_BATCH, true, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SMALL_BATCH, true, 16);
+        test_iterate_batch_leaves_impl::<GL4>(CONSTANT_BATCH, true, 16);
     }
 
     #[test]
-    fn test_visit_extension_batch_leaves() {
-        test_visit_batch_leaves_impl::<BS>(SAMPLE_BATCHES[0], false, 16);
-        test_visit_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], false, 16);
-        test_visit_batch_leaves_impl::<KB8>(SAMPLE_BATCHES[0], false, 16);
-        test_visit_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], false, 64);
-        test_visit_batch_leaves_impl::<GL4>(UNEVEN_BATCH, false, 16);
-        test_visit_batch_leaves_impl::<GL4>(SMALL_BATCH, false, 16);
-        test_visit_batch_leaves_impl::<GL4>(CONSTANT_BATCH, false, 16);
+    fn test_iterate_extension_batch_leaves() {
+        test_iterate_batch_leaves_impl::<BS>(SAMPLE_BATCHES[0], false, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], false, 16);
+        test_iterate_batch_leaves_impl::<KB8>(SAMPLE_BATCHES[0], false, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SAMPLE_BATCHES[0], false, 64);
+        test_iterate_batch_leaves_impl::<GL4>(UNEVEN_BATCH, false, 16);
+        test_iterate_batch_leaves_impl::<GL4>(SMALL_BATCH, false, 16);
+        test_iterate_batch_leaves_impl::<GL4>(CONSTANT_BATCH, false, 16);
     }
 
     fn test_batch_leaf_impl<F: Field256>(batch: &[&[u64]], base_field: bool, domain_size: usize) {
