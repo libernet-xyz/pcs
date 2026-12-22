@@ -114,6 +114,13 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    /// Returns the size of the extended evaluation domain, `degree_bound * 2^blowup_log2`.
+    ///
+    /// REQUIRES: the requirements must be [valid](`Self::validate`).
+    pub fn extended_domain_size(&self) -> usize {
+        self.degree_bound << self.blowup_log2
+    }
+
     /// Checks that these requirements are valid for the field `F`, returning an error otherwise.
     pub fn validate<F: Field>(&self) -> Result<()> {
         if !self.degree_bound.is_power_of_two() {
