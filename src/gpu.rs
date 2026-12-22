@@ -7,6 +7,9 @@
 //! searches can also run on the same grinder at the same time, sharing the GPU. GPU grinders are
 //! `Send` and `Sync` on native platforms, but not on the web, where the GPU objects aren't.
 //!
+//! A grinder runs on the high-performance GPU of the host unless its [`Options::adapter`] selects
+//! another one.
+//!
 //! The search runs in batches so that it doesn't keep the GPU busy for more than a few milliseconds
 //! at a time, starting with a small batch and adapting its size to the speed of the GPU (see
 //! [`Options`]). A grinder remembers the size it adapted to, so that only its first search starts
@@ -43,8 +46,16 @@ const GRIND_SHADER: &str = include_str!("grind.wgsl");
 const PARAMS_SIZE: usize = 80;
 
 /// Settings of the GPU grinders ([`Sha2GpuGrinder`] and [`Keccak256GpuGrinder`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
+    /// The GPU to run on, e.g. one of the adapters returned by
+    /// [`wgpu::Instance::enumerate_adapters`].
+    ///
+    /// The default, `None`, requests the high-performance adapter of the host, as per
+    /// [`wgpu::PowerPreference::HighPerformance`]. On native platforms wgpu prefers a discrete GPU
+    /// over an integrated one, while on the web the browser chooses.
+    pub adapter: Option<wgpu::Adapter>,
+
     /// The longest time, in milliseconds, that a batch should keep the GPU busy.
     ///
     /// The grinder adapts the size of its batches so that each one takes
@@ -82,6 +93,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            adapter: None,
             max_gpu_stall_millis: 16,
             target_gpu_stall_percent: 90,
             min_batch_size: 256,
@@ -165,15 +177,18 @@ struct Gpu {
 }
 
 impl Gpu {
-    async fn new() -> Result<Self> {
-        let instance = wgpu::Instance::default();
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            })
-            .await
-            .context("no GPU available")?;
+    /// Opens a device on `adapter`, or on the high-performance adapter of the host if `None`.
+    async fn new(adapter: Option<&wgpu::Adapter>) -> Result<Self> {
+        let adapter = match adapter {
+            Some(adapter) => adapter.clone(),
+            None => wgpu::Instance::default()
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                })
+                .await
+                .context("no GPU available")?,
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("starkom-pcs"),
@@ -348,13 +363,13 @@ mod internal {
     }
 
     impl<H: GpuHash> GpuGrinder<H> {
-        /// Opens the GPU and compiles the search shader.
+        /// Opens the GPU of [`Options::adapter`] and compiles the search shader.
         ///
-        /// Returns an error if the `options` are invalid (see [`Options::validate`]) or if no GPU
-        /// is available.
+        /// Returns an error if the `options` are invalid (see [`Options::validate`]) or if the GPU
+        /// can't be opened.
         pub async fn new(options: Options) -> Result<Self> {
             options.validate()?;
-            let gpu = Gpu::new().await?;
+            let gpu = Gpu::new(options.adapter.as_ref()).await?;
             let shader = format!("{}{GRIND_SHADER}", H::SHADER);
             let prepare_pipeline = gpu.create_pipeline(&shader, "prepare_search");
             let search_pipeline = gpu.create_pipeline(&shader, "search");
@@ -362,8 +377,8 @@ mod internal {
                 gpu,
                 prepare_pipeline,
                 search_pipeline,
-                options,
                 batch_size: AtomicUsize::new(options.min_batch_size),
+                options,
                 _hash: PhantomData,
             })
         }
@@ -526,6 +541,7 @@ mod tests {
     #[test]
     fn test_default_options() {
         let options = Options::default();
+        assert!(options.adapter.is_none());
         assert_eq!(options.max_gpu_stall_millis, 16);
         assert_eq!(options.target_gpu_stall_percent, 90);
         assert_eq!(options.min_batch_size, 256);
@@ -541,6 +557,7 @@ mod tests {
         max_batch_growth: usize,
     ) -> Options {
         Options {
+            adapter: None,
             max_gpu_stall_millis,
             target_gpu_stall_percent,
             min_batch_size,
@@ -696,7 +713,7 @@ mod tests {
 ";
 
         fn new(hash_shader: &str, main: &str) -> Self {
-            let gpu = block_on(Gpu::new()).unwrap();
+            let gpu = block_on(Gpu::new(None)).unwrap();
             let shader = format!("{hash_shader}{}{main}", Self::BINDINGS);
             let pipeline = gpu.create_pipeline(&shader, "main");
             Self { gpu, pipeline }
@@ -1002,6 +1019,7 @@ fn main() {
     #[test]
     fn test_grind_nonce_with_options() {
         let options = Options {
+            adapter: None,
             max_gpu_stall_millis: 16,
             target_gpu_stall_percent: 80,
             min_batch_size: 1,
@@ -1018,8 +1036,20 @@ fn main() {
             min_batch_size: 0,
             ..Default::default()
         };
-        assert!(block_on(Sha2GpuGrinder::new(options)).is_err());
+        assert!(block_on(Sha2GpuGrinder::new(options.clone())).is_err());
         assert!(block_on(Keccak256GpuGrinder::new(options)).is_err());
+    }
+
+    #[test]
+    fn test_grind_nonce_with_adapter() {
+        let instance = wgpu::Instance::default();
+        let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        let options = Options {
+            adapter: Some(adapters[0].clone()),
+            ..Default::default()
+        };
+        let grinder = block_on(Sha2GpuGrinder::new(options)).unwrap();
+        test_grind_nonce_impl(&grinder, 12, 2101);
     }
 
     #[test]
