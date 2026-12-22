@@ -1,10 +1,10 @@
 use crate::hash::{Hasher, MerkleHasher};
-use crate::starkom::proto::pcs::v12 as proto;
+use crate::starkom::proto::pcs::v13 as proto;
 use crate::utils;
 use anyhow::{Result, anyhow};
 use primitive_types::{H256, U256, U512};
 use sha2::Digest;
-use starkom_ff::{Field, Field256};
+use starkom_ff::Field256;
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -297,6 +297,22 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
     }
 }
 
+/// The leaves of a [`Tree`]: N vectors of base field values, N being a power of 2.
+///
+/// Depending on the number of committed polynomials, the leaves may take up a lot of space; so this
+/// interface allows implementors to avoid keeping them in memory.
+pub(crate) trait Leaves<F: Field256> {
+    /// Returns the number of leaves N, a power of 2.
+    fn num_leaves(&self) -> usize;
+
+    /// Returns an iterator yielding the index and the values of every leaf exactly once, in any
+    /// order.
+    fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)>;
+
+    /// Returns the values of the leaf at `index`, which must be less than N.
+    fn leaf(&self, index: usize) -> Vec<F::BaseField>;
+}
+
 /// A Merkle tree whose leaves are multiple polynomial evaluations.
 ///
 /// The tree has N leaves in total, with N being the size of the extended domain, and its leaves
@@ -307,42 +323,29 @@ impl<F: Field256, H: Hasher<F>> Proof<F, H> {
 /// respectively, and hash their leaves with different DSTs (see [`BaseLeafHasher`] and
 /// [`WideLeafHasher`]).
 ///
-/// The internal nodes are single hashes.
+/// The internal nodes are single hashes. The tree stores all its hashes along with an abstraction
+/// for its [`Leaves`].
 #[derive(Debug, Clone)]
-pub(crate) struct Tree<F: Field256, H: Hasher<F>> {
-    /// The base field values committed in the tree. The outer array has one entry for every column,
-    /// and every inner array has N entries.
-    columns: Vec<Vec<F::BaseField>>,
-    /// The internal nodes of the tree. There are 2*N-1 nodes in this array, with N = number of
-    /// leaves. The nodes of the bottom layer are the hashes of the corresponding leaves.
+pub(crate) struct Tree<F: Field256, L: Leaves<F>, H: Hasher<F>> {
+    leaves: L,
+    /// All the nodes of the tree, stored as described in [`merklify`]: 2*N-1 hashes, the first N
+    /// of which are the hashes of the leaves.
     hashes: Vec<H256>,
     _data: PhantomData<(F, H)>,
 }
 
-impl<F: Field256, H: Hasher<F>> Tree<F, H> {
-    /// Constructs a Merkle tree from a matrix of base field values, hashing every leaf with `K`.
-    ///
-    /// The outer array of `columns` contains one entry per column, and each of the inner arrays
-    /// represents the values of a column at all points of the (extended) evaluation domain.
-    ///
-    /// The outer array must have at least 1 element and all inner arrays must have the same size N,
-    /// which must be the size of the (extended) evaluation domain (always a power of 2).
-    fn with_leaf_hasher<K: LeafHasher<F, H>>(columns: Vec<Vec<F::BaseField>>) -> Self {
-        let num_columns = columns.len();
-        assert!(num_columns > 0);
-        let n = columns[0].len();
+impl<F: Field256, L: Leaves<F>, H: Hasher<F>> Tree<F, L, H> {
+    /// Constructs a Merkle tree on `leaves`, hashing every leaf with `K`.
+    fn with_leaf_hasher<K: LeafHasher<F, H>>(leaves: L) -> Self {
+        let n = leaves.num_leaves();
         assert!(n.is_power_of_two());
-        assert!(columns.iter().all(|column| column.len() == n));
         let mut hashes = vec![H256::default(); n * 2 - 1];
-        let mut leaf = Vec::with_capacity(num_columns);
-        for i in 0..n {
-            leaf.clear();
-            leaf.extend(columns.iter().map(|column| column[i]));
-            hashes[i] = K::hash(leaf.as_slice());
+        for (index, values) in leaves.iter() {
+            hashes[index] = K::hash(values.as_slice());
         }
         merklify::<H>(hashes.as_mut_slice(), n);
         Self {
-            columns,
+            leaves,
             hashes,
             _data: Default::default(),
         }
@@ -350,61 +353,40 @@ impl<F: Field256, H: Hasher<F>> Tree<F, H> {
 
     /// Constructs a Merkle tree committing polynomials over `F`.
     ///
-    /// The outer array of `evaluations` contains one entry per committed polynomial, and each of
-    /// the inner arrays represents the evaluations of a polynomial over the (extended) evaluation
-    /// domain. Every polynomial contributes `T` columns to the tree, one for every coordinate of
-    /// its evaluations over `F::BaseField`.
-    ///
-    /// The outer array must have at least 1 element (at least 1 polynomial must be committed) and
-    /// all inner arrays must have the same size N, which must be the size of the (extended)
-    /// evaluation domain (always a power of 2).
-    pub(crate) fn new(evaluations: Vec<Vec<F>>) -> Self {
-        let mut columns = Vec::with_capacity(evaluations.len() * F::EXTENSION_DEGREE);
-        let mut coordinates = vec![F::BaseField::ZERO; F::EXTENSION_DEGREE];
-        for values in evaluations {
-            let start = columns.len();
-            columns.resize(
-                start + F::EXTENSION_DEGREE,
-                vec![F::BaseField::ZERO; values.len()],
-            );
-            for (i, value) in values.iter().enumerate() {
-                value.to_base_coordinates(coordinates.as_mut_slice());
-                for (column, &coordinate) in columns[start..].iter_mut().zip(coordinates.iter()) {
-                    column[i] = coordinate;
-                }
-            }
-        }
-        Self::with_leaf_hasher::<WideLeafHasher<F, H>>(columns)
+    /// Every leaf holds the evaluations of all the committed polynomials at a point of the
+    /// (extended) evaluation domain, every evaluation contributing its `T` coordinates over
+    /// `F::BaseField`.
+    pub(crate) fn new(leaves: L) -> Self {
+        Self::with_leaf_hasher::<WideLeafHasher<F, H>>(leaves)
     }
 
     /// Constructs a Merkle tree committing polynomials over `F::BaseField`.
     ///
-    /// Same as [`Self::new`], but every polynomial contributes a single column of evaluations.
-    pub(crate) fn new_from_base(evaluations: Vec<Vec<F::BaseField>>) -> Self {
-        Self::with_leaf_hasher::<BaseLeafHasher<F, H>>(evaluations)
+    /// Same as [`Self::new`], but every polynomial contributes a single value to every leaf.
+    pub(crate) fn new_from_base(leaves: L) -> Self {
+        Self::with_leaf_hasher::<BaseLeafHasher<F, H>>(leaves)
+    }
+
+    /// Returns the leaves of the tree.
+    pub(crate) fn leaves(&self) -> &L {
+        &self.leaves
     }
 
     /// Returns the number of leaves in the tree, corresponding to the size of the evaluation domain
     /// (always a power of 2).
     pub(crate) fn num_leaves(&self) -> usize {
-        self.columns[0].len()
+        self.leaves.num_leaves()
     }
 
     /// Returns the root hash of the Merkle tree.
     pub(crate) fn root_hash(&self) -> H256 {
-        let n = self.num_leaves();
-        self.hashes[(n - 1) * 2]
-    }
-
-    /// Returns a vector representing the i-th leaf, with one value for every column.
-    pub(crate) fn leaf(&self, index: usize) -> Vec<F::BaseField> {
-        self.columns.iter().map(|column| column[index]).collect()
+        self.hashes[self.hashes.len() - 1]
     }
 
     /// Returns a Merkle proof for the leaf at `index`.
     pub(crate) fn query(&self, index: usize) -> Proof<F, H> {
         Proof {
-            leaf: self.leaf(index),
+            leaf: self.leaves.leaf(index),
             path: merkle_path(self.hashes.as_slice(), self.num_leaves(), index),
             _data: PhantomData,
         }
@@ -440,14 +422,55 @@ mod tests {
         columns.iter().map(|column| make_values(column)).collect()
     }
 
-    /// Builds a Merkle tree on the evaluations of polynomials over `F`, given as small integers.
-    fn make_tree<F: Field256, H: Hasher<F>>(columns: &[&[u16]]) -> Tree<F, H> {
-        Tree::new(make_columns(columns))
+    /// The leaves of the trees of the tests: the columns of a matrix of base field values.
+    struct ColumnLeaves<F: Field256> {
+        columns: Vec<Vec<F::BaseField>>,
+    }
+
+    impl<F: Field256> Leaves<F> for ColumnLeaves<F> {
+        fn num_leaves(&self) -> usize {
+            self.columns[0].len()
+        }
+
+        fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)> {
+            (0..self.num_leaves()).map(|index| (index, self.leaf(index)))
+        }
+
+        fn leaf(&self, index: usize) -> Vec<F::BaseField> {
+            self.columns.iter().map(|column| column[index]).collect()
+        }
+    }
+
+    /// A Merkle tree of the tests.
+    type TestTree<F, H> = Tree<F, ColumnLeaves<F>, H>;
+
+    /// Builds a Merkle tree on the evaluations of polynomials over `F`, given as small integers:
+    /// every evaluation contributes its coordinates over the base field, one column each.
+    fn make_tree<F: Field256, H: Hasher<F>>(columns: &[&[u16]]) -> TestTree<F, H> {
+        let leaves = ColumnLeaves {
+            columns: columns
+                .iter()
+                .flat_map(|column| {
+                    let values = make_values::<F>(column);
+                    (0..F::EXTENSION_DEGREE)
+                        .map(|coordinate| {
+                            values
+                                .iter()
+                                .map(|value| utils::flatten(&[*value])[coordinate])
+                                .collect()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        };
+        Tree::new(leaves)
     }
 
     /// Builds a Merkle tree on the evaluations of polynomials over the base field of `F`.
-    fn make_base_tree<F: Field256, H: Hasher<F>>(columns: &[&[u16]]) -> Tree<F, H> {
-        Tree::new_from_base(make_columns(columns))
+    fn make_base_tree<F: Field256, H: Hasher<F>>(columns: &[&[u16]]) -> TestTree<F, H> {
+        Tree::new_from_base(ColumnLeaves {
+            columns: make_columns(columns),
+        })
     }
 
     /// Eight distinct leaf hashes.
@@ -979,7 +1002,10 @@ mod tests {
         expected_root_hash: &'static str,
     ) {
         let tree = make_tree::<F, H>(columns);
-        assert_eq!(tree.leaf(0).len(), columns.len() * F::EXTENSION_DEGREE);
+        assert_eq!(
+            tree.leaves().leaf(0).len(),
+            columns.len() * F::EXTENSION_DEGREE
+        );
         assert_eq!(tree.num_leaves(), columns[0].len());
         assert_eq!(tree.root_hash(), parse::<H256>(expected_root_hash));
     }
@@ -1189,7 +1215,7 @@ mod tests {
         expected_root_hash: &'static str,
     ) {
         let tree = make_base_tree::<F, H>(columns);
-        assert_eq!(tree.leaf(0).len(), columns.len());
+        assert_eq!(tree.leaves().leaf(0).len(), columns.len());
         assert_eq!(tree.num_leaves(), columns[0].len());
         assert_eq!(tree.root_hash(), parse::<H256>(expected_root_hash));
     }
@@ -1243,19 +1269,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tree_leaves() {
-        let tree = make_tree::<BS, Sha2Hash<BS>>(&SAMPLE_COLUMNS);
-        assert_eq!(tree.leaf(0), make_values::<BS>(&[12, 42, 78]));
-        assert_eq!(tree.leaf(1), make_values::<BS>(&[34, 43, 56]));
-        assert_eq!(tree.leaf(2), make_values::<BS>(&[56, 44, 34]));
-        assert_eq!(tree.leaf(3), make_values::<BS>(&[78, 45, 12]));
-        assert_eq!(tree.leaf(4), make_values::<BS>(&[90, 46, 90]));
-        assert_eq!(tree.leaf(5), make_values::<BS>(&[12, 47, 78]));
-        assert_eq!(tree.leaf(6), make_values::<BS>(&[34, 48, 56]));
-        assert_eq!(tree.leaf(7), make_values::<BS>(&[56, 49, 34]));
-    }
-
-    #[test]
     fn test_query_leaf() {
         let tree = make_tree::<BS, Sha2Hash<BS>>(&SAMPLE_COLUMNS);
         let proof = tree.query(5);
@@ -1289,25 +1302,6 @@ mod tests {
         let proof = tree.query(0);
         assert_eq!(proof.leaf(), make_values::<BS>(&[12, 34]));
         assert_eq!(proof.path, []);
-    }
-
-    #[test]
-    fn test_extension_tree_leaves() {
-        let values = vec![
-            GL4::from_base_coordinates(&[1u32, 2, 3, 4].map(GL::from)),
-            GL4::from_base_coordinates(&[5u32, 6, 7, 8].map(GL::from)),
-        ];
-        let tree = Tree::<GL4, Sha2Hash<GL4>>::new(vec![values]);
-        assert_eq!(tree.leaf(0), [1u32, 2, 3, 4].map(GL::from));
-        assert_eq!(tree.leaf(1), [5u32, 6, 7, 8].map(GL::from));
-    }
-
-    #[test]
-    fn test_prime_field_tree_leaves() {
-        let values = make_values::<BS>(&[12, 34]);
-        let tree = Tree::<BS, Sha2Hash<BS>>::new(vec![values]);
-        assert_eq!(tree.leaf(0), make_values::<BS>(&[12]));
-        assert_eq!(tree.leaf(1), make_values::<BS>(&[34]));
     }
 
     #[test]

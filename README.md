@@ -19,14 +19,12 @@ implementation that works with any field with sufficient 2-adicity.
 >
 > 1. Add at least [`num_queries`][num_queries] + T \* (num_opened_points + 1) uniformly random
 >    elements to every polynomial, where T is the [`EXTENSION_DEGREE`][extension-degree] of the
->    field you're using. Compute `num_queries` from the options expected by the verifier, i.e. with
->    the minimum number of grinding bits it accepts: provers can target more grinding bits (see
->    [`Options::satisfies`][options-satisfies]), which means fewer queries, but never fewer grinding
->    bits. Every query reveals one element of every polynomial, and every opened point reveals T
->    elements because it's in the 256-bit field. The remaining T elements add ~256 bits of
->    excess entropy: the Merkle roots and paths are deterministic hashes of all evaluations, so with
->    less excess entropy an observer could guess a low-entropy polynomial and check the guess
->    against them by brute force.
+>    field you're using. Compute `num_queries` from the [`Requirements`][requirements] of the
+>    verifier. Every query reveals one element of every polynomial, and every opened point reveals T
+>    elements because it's in the 256-bit field. The remaining T elements add ~256 bits of excess
+>    entropy: the Merkle roots and paths are deterministic hashes of all evaluations, so with less
+>    excess entropy an observer could guess a low-entropy polynomial and check the guess against
+>    them by brute force.
 > 2. Make sure that every Merkle leaf has at least ~256 bits of entropy, because the Merkle paths
 >    reveal the hashes of unopened leaves. A polynomial over the 256-bit field is enough on its own,
 >    but a batch of polynomials over the base field needs at least T of them. If a batch has fewer,
@@ -83,5 +81,6 @@ implemented in the most EVM-friendly possible way. Check out Starkom's [EVM veri
 [options-satisfies]: https://docs.rs/starkom-pcs/latest/starkom_pcs/struct.Options.html#method.satisfies
 [plonk-options-blind]: https://docs.rs/starkom-plonk/latest/starkom_plonk/struct.CircuitOptions.html#structfield.blind
 [proof-verify]: https://docs.rs/starkom-pcs/latest/starkom_pcs/struct.Proof.html#method.verify
+[requirements]: https://docs.rs/starkom-pcs/latest/starkom_pcs/struct.Requirements.html
 [schraderbrau]: https://docs.rs/starkom-schraderbrau
 [starkom-plonk]: https://docs.rs/starkom-plonk
