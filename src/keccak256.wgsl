@@ -21,56 +21,135 @@ const ROUND_CONSTANTS = array<vec2<u32>, 24>(
   vec2<u32>(0x80000001u, 0x00000000u), vec2<u32>(0x80008008u, 0x80000000u),
 );
 
-// The rotation offsets of the rho step, indexed by `x + 5 * y`.
-const ROTATION_OFFSETS = array<u32, 25>(
-  0u, 1u, 62u, 28u, 27u, 36u, 44u, 6u, 55u, 20u, 3u, 10u, 43u, 25u, 39u, 41u, 45u, 15u, 21u, 8u,
-  18u, 2u, 61u, 56u, 14u,
-);
-
-// Rotates a 64-bit lane left by `n` bits, with `n < 64`.
-fn rotate_left(lane: vec2<u32>, n: u32) -> vec2<u32> {
-  let swapped = select(lane, lane.yx, n >= 32u);
-  let shift = n % 32u;
-  let rotated = vec2<u32>(
-    (swapped.x << shift) | (swapped.y >> (32u - shift)),
-    (swapped.y << shift) | (swapped.x >> (32u - shift)),
-  );
-  return select(rotated, swapped, shift == 0u);
-}
-
 // The Keccak-f[1600] permutation.
+//
+// The body of the round is unrolled and keeps every lane in its own variable, because GPUs are slow
+// at indexing local arrays with loop variables: `a7`, for example, is lane 7 of the state.
 fn permute(state: array<vec2<u32>, 25>) -> array<vec2<u32>, 25> {
-  var a = state;
+  var a0 = state[0];
+  var a1 = state[1];
+  var a2 = state[2];
+  var a3 = state[3];
+  var a4 = state[4];
+  var a5 = state[5];
+  var a6 = state[6];
+  var a7 = state[7];
+  var a8 = state[8];
+  var a9 = state[9];
+  var a10 = state[10];
+  var a11 = state[11];
+  var a12 = state[12];
+  var a13 = state[13];
+  var a14 = state[14];
+  var a15 = state[15];
+  var a16 = state[16];
+  var a17 = state[17];
+  var a18 = state[18];
+  var a19 = state[19];
+  var a20 = state[20];
+  var a21 = state[21];
+  var a22 = state[22];
+  var a23 = state[23];
+  var a24 = state[24];
   for (var round = 0u; round < 24u; round++) {
     // theta
-    var c: array<vec2<u32>, 5>;
-    for (var x = 0u; x < 5u; x++) {
-      c[x] = a[x] ^ a[x + 5u] ^ a[x + 10u] ^ a[x + 15u] ^ a[x + 20u];
-    }
-    for (var x = 0u; x < 5u; x++) {
-      let d = c[(x + 4u) % 5u] ^ rotate_left(c[(x + 1u) % 5u], 1u);
-      for (var y = 0u; y < 5u; y++) {
-        a[x + 5u * y] ^= d;
-      }
-    }
+    let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+    let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+    let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+    let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+    let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+    let d0 = c4 ^ vec2<u32>((c1.x << 1u) | (c1.y >> 31u), (c1.y << 1u) | (c1.x >> 31u));
+    let d1 = c0 ^ vec2<u32>((c2.x << 1u) | (c2.y >> 31u), (c2.y << 1u) | (c2.x >> 31u));
+    let d2 = c1 ^ vec2<u32>((c3.x << 1u) | (c3.y >> 31u), (c3.y << 1u) | (c3.x >> 31u));
+    let d3 = c2 ^ vec2<u32>((c4.x << 1u) | (c4.y >> 31u), (c4.y << 1u) | (c4.x >> 31u));
+    let d4 = c3 ^ vec2<u32>((c0.x << 1u) | (c0.y >> 31u), (c0.y << 1u) | (c0.x >> 31u));
+    a0 ^= d0;
+    a1 ^= d1;
+    a2 ^= d2;
+    a3 ^= d3;
+    a4 ^= d4;
+    a5 ^= d0;
+    a6 ^= d1;
+    a7 ^= d2;
+    a8 ^= d3;
+    a9 ^= d4;
+    a10 ^= d0;
+    a11 ^= d1;
+    a12 ^= d2;
+    a13 ^= d3;
+    a14 ^= d4;
+    a15 ^= d0;
+    a16 ^= d1;
+    a17 ^= d2;
+    a18 ^= d3;
+    a19 ^= d4;
+    a20 ^= d0;
+    a21 ^= d1;
+    a22 ^= d2;
+    a23 ^= d3;
+    a24 ^= d4;
     // rho and pi
-    var b: array<vec2<u32>, 25>;
-    for (var x = 0u; x < 5u; x++) {
-      for (var y = 0u; y < 5u; y++) {
-        b[y + 5u * ((2u * x + 3u * y) % 5u)] =
-            rotate_left(a[x + 5u * y], ROTATION_OFFSETS[x + 5u * y]);
-      }
-    }
+    let b0 = a0;
+    let b1 = vec2<u32>((a6.y << 12u) | (a6.x >> 20u), (a6.x << 12u) | (a6.y >> 20u));
+    let b2 = vec2<u32>((a12.y << 11u) | (a12.x >> 21u), (a12.x << 11u) | (a12.y >> 21u));
+    let b3 = vec2<u32>((a18.x << 21u) | (a18.y >> 11u), (a18.y << 21u) | (a18.x >> 11u));
+    let b4 = vec2<u32>((a24.x << 14u) | (a24.y >> 18u), (a24.y << 14u) | (a24.x >> 18u));
+    let b5 = vec2<u32>((a3.x << 28u) | (a3.y >> 4u), (a3.y << 28u) | (a3.x >> 4u));
+    let b6 = vec2<u32>((a9.x << 20u) | (a9.y >> 12u), (a9.y << 20u) | (a9.x >> 12u));
+    let b7 = vec2<u32>((a10.x << 3u) | (a10.y >> 29u), (a10.y << 3u) | (a10.x >> 29u));
+    let b8 = vec2<u32>((a16.y << 13u) | (a16.x >> 19u), (a16.x << 13u) | (a16.y >> 19u));
+    let b9 = vec2<u32>((a22.y << 29u) | (a22.x >> 3u), (a22.x << 29u) | (a22.y >> 3u));
+    let b10 = vec2<u32>((a1.x << 1u) | (a1.y >> 31u), (a1.y << 1u) | (a1.x >> 31u));
+    let b11 = vec2<u32>((a7.x << 6u) | (a7.y >> 26u), (a7.y << 6u) | (a7.x >> 26u));
+    let b12 = vec2<u32>((a13.x << 25u) | (a13.y >> 7u), (a13.y << 25u) | (a13.x >> 7u));
+    let b13 = vec2<u32>((a19.x << 8u) | (a19.y >> 24u), (a19.y << 8u) | (a19.x >> 24u));
+    let b14 = vec2<u32>((a20.x << 18u) | (a20.y >> 14u), (a20.y << 18u) | (a20.x >> 14u));
+    let b15 = vec2<u32>((a4.x << 27u) | (a4.y >> 5u), (a4.y << 27u) | (a4.x >> 5u));
+    let b16 = vec2<u32>((a5.y << 4u) | (a5.x >> 28u), (a5.x << 4u) | (a5.y >> 28u));
+    let b17 = vec2<u32>((a11.x << 10u) | (a11.y >> 22u), (a11.y << 10u) | (a11.x >> 22u));
+    let b18 = vec2<u32>((a17.x << 15u) | (a17.y >> 17u), (a17.y << 15u) | (a17.x >> 17u));
+    let b19 = vec2<u32>((a23.y << 24u) | (a23.x >> 8u), (a23.x << 24u) | (a23.y >> 8u));
+    let b20 = vec2<u32>((a2.y << 30u) | (a2.x >> 2u), (a2.x << 30u) | (a2.y >> 2u));
+    let b21 = vec2<u32>((a8.y << 23u) | (a8.x >> 9u), (a8.x << 23u) | (a8.y >> 9u));
+    let b22 = vec2<u32>((a14.y << 7u) | (a14.x >> 25u), (a14.x << 7u) | (a14.y >> 25u));
+    let b23 = vec2<u32>((a15.y << 9u) | (a15.x >> 23u), (a15.x << 9u) | (a15.y >> 23u));
+    let b24 = vec2<u32>((a21.x << 2u) | (a21.y >> 30u), (a21.y << 2u) | (a21.x >> 30u));
     // chi
-    for (var x = 0u; x < 5u; x++) {
-      for (var y = 0u; y < 5u; y++) {
-        a[x + 5u * y] = b[x + 5u * y] ^ (~b[(x + 1u) % 5u + 5u * y] & b[(x + 2u) % 5u + 5u * y]);
-      }
-    }
+    a0 = b0 ^ (~b1 & b2);
+    a1 = b1 ^ (~b2 & b3);
+    a2 = b2 ^ (~b3 & b4);
+    a3 = b3 ^ (~b4 & b0);
+    a4 = b4 ^ (~b0 & b1);
+    a5 = b5 ^ (~b6 & b7);
+    a6 = b6 ^ (~b7 & b8);
+    a7 = b7 ^ (~b8 & b9);
+    a8 = b8 ^ (~b9 & b5);
+    a9 = b9 ^ (~b5 & b6);
+    a10 = b10 ^ (~b11 & b12);
+    a11 = b11 ^ (~b12 & b13);
+    a12 = b12 ^ (~b13 & b14);
+    a13 = b13 ^ (~b14 & b10);
+    a14 = b14 ^ (~b10 & b11);
+    a15 = b15 ^ (~b16 & b17);
+    a16 = b16 ^ (~b17 & b18);
+    a17 = b17 ^ (~b18 & b19);
+    a18 = b18 ^ (~b19 & b15);
+    a19 = b19 ^ (~b15 & b16);
+    a20 = b20 ^ (~b21 & b22);
+    a21 = b21 ^ (~b22 & b23);
+    a22 = b22 ^ (~b23 & b24);
+    a23 = b23 ^ (~b24 & b20);
+    a24 = b24 ^ (~b20 & b21);
     // iota
-    a[0] ^= ROUND_CONSTANTS[round];
+    a0 ^= ROUND_CONSTANTS[round];
   }
-  return a;
+  return array<vec2<u32>, 25>(
+    a0, a1, a2, a3, a4,
+    a5, a6, a7, a8, a9,
+    a10, a11, a12, a13, a14,
+    a15, a16, a17, a18, a19,
+    a20, a21, a22, a23, a24,
+  );
 }
 
 // Reverses the order of the bytes of `x`, converting between big-endian and little-endian.
@@ -93,12 +172,15 @@ fn prepare(dst: array<u32, 8>, seed: array<u32, 8>) -> array<u32, 16> {
 }
 
 fn proof_of_work_hash(prepared: array<u32, 16>, nonce_high: u32, nonce_low: u32) -> array<u32, 8> {
-  var values = prepared;
   var state: array<vec2<u32>, 25>;
-  for (var i = 0u; i < 4u; i++) {
-    state[i] = vec2<u32>(values[2u * i], values[2u * i + 1u]);
-    state[8u + i] = vec2<u32>(values[8u + 2u * i], values[9u + 2u * i]);
-  }
+  state[0] = vec2<u32>(prepared[0], prepared[1]);
+  state[1] = vec2<u32>(prepared[2], prepared[3]);
+  state[2] = vec2<u32>(prepared[4], prepared[5]);
+  state[3] = vec2<u32>(prepared[6], prepared[7]);
+  state[8] = vec2<u32>(prepared[8], prepared[9]);
+  state[9] = vec2<u32>(prepared[10], prepared[11]);
+  state[10] = vec2<u32>(prepared[12], prepared[13]);
+  state[11] = vec2<u32>(prepared[14], prepared[15]);
   // The length 2 is the last byte of lane 7.
   state[7] = vec2<u32>(0u, 0x02000000u);
   // The nonce is the last 8 bytes of lane 15.
