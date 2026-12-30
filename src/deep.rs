@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use primitive_types::{H256, U256};
 use prost_types::Any;
 use starkom_ff::{Field, Field256};
-use starkom_poly::Polynomial;
+use starkom_poly::{LowDegreeExtender2, Polynomial};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -434,8 +434,9 @@ trait BatchKind<F: Field256> {
     /// `F::BaseField` or `F`.
     type Value: Field + Mul<F::BaseField, Output = Self::Value>;
 
-    /// Appends an evaluation to a leaf, as its coordinates over `F::BaseField`.
-    fn push(leaf: &mut Vec<F::BaseField>, value: Self::Value);
+    /// Converts the evaluations of all polynomials at a point into a leaf, ie. into their
+    /// coordinates over `F::BaseField`.
+    fn make_leaf(values: Vec<Self::Value>) -> Vec<F::BaseField>;
 }
 
 #[derive(Debug, Clone)]
@@ -444,8 +445,8 @@ struct BaseBatch;
 impl<F: Field256> BatchKind<F> for BaseBatch {
     type Value = F::BaseField;
 
-    fn push(leaf: &mut Vec<F::BaseField>, value: F::BaseField) {
-        leaf.push(value);
+    fn make_leaf(values: Vec<F::BaseField>) -> Vec<F::BaseField> {
+        values
     }
 }
 
@@ -455,10 +456,12 @@ struct ExtensionBatch;
 impl<F: Field256> BatchKind<F> for ExtensionBatch {
     type Value = F;
 
-    fn push(leaf: &mut Vec<F::BaseField>, value: F) {
-        let start = leaf.len();
-        leaf.resize(start + F::EXTENSION_DEGREE, F::BaseField::ZERO);
-        value.to_base_coordinates(&mut leaf[start..]);
+    fn make_leaf(values: Vec<F>) -> Vec<F::BaseField> {
+        let mut leaf = vec![F::BaseField::ZERO; values.len() * F::EXTENSION_DEGREE];
+        for (coordinates, value) in leaf.chunks_exact_mut(F::EXTENSION_DEGREE).zip(values) {
+            value.to_base_coordinates(coordinates);
+        }
+        leaf
     }
 }
 
@@ -471,7 +474,7 @@ impl<F: Field256> BatchKind<F> for ExtensionBatch {
 #[derive(Debug, Clone)]
 struct BatchLeaves<F: Field256, K: BatchKind<F>> {
     polynomials: Vec<Polynomial<K::Value>>,
-    num_leaves: usize,
+    extender: LowDegreeExtender2<K::Value>,
     _data: PhantomData<K>,
 }
 
@@ -479,9 +482,15 @@ impl<F: Field256, K: BatchKind<F>> BatchLeaves<F, K> {
     /// Returns the leaves of a batch of `polynomials` over an extended evaluation domain of size
     /// `num_leaves`.
     fn new(polynomials: Vec<Polynomial<K::Value>>, num_leaves: usize) -> Self {
+        let degree_bound = polynomials
+            .iter()
+            .map(Polynomial::degree_bound)
+            .max()
+            .unwrap_or(0);
+        let shift = <K::Value as Field>::BaseField::MULTIPLICATIVE_GENERATOR;
         Self {
             polynomials,
-            num_leaves,
+            extender: LowDegreeExtender2::new(degree_bound, num_leaves, shift),
             _data: PhantomData,
         }
     }
@@ -489,62 +498,31 @@ impl<F: Field256, K: BatchKind<F>> BatchLeaves<F, K> {
 
 impl<F: Field256, K: BatchKind<F>> Leaves<F> for BatchLeaves<F, K> {
     fn num_leaves(&self) -> usize {
-        self.num_leaves
+        self.extender.domain_size()
     }
 
     fn iter(&self) -> impl Iterator<Item = (usize, Vec<F::BaseField>)> {
-        let polynomials = self.polynomials.as_slice();
-        let num_leaves = self.num_leaves;
-        let degree_bounds: Vec<usize> = polynomials.iter().map(Polynomial::degree_bound).collect();
-        let coset_size = degree_bounds
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .next_power_of_two();
-        assert!(coset_size <= num_leaves);
-        let num_cosets = num_leaves / coset_size;
-        let leaf_size = polynomials.len() * K::Value::EXTENSION_DEGREE;
-        (0..num_cosets).flat_map(move |coset| {
-            let shift = Polynomial::<F>::coset_element2(coset, num_leaves);
-            let evaluations: Vec<Vec<K::Value>> = polynomials
-                .iter()
-                .zip(&degree_bounds)
-                .map(|(polynomial, &degree_bound)| {
-                    let mut coefficients = Vec::with_capacity(coset_size);
-                    let mut power = F::BaseField::ONE;
-                    for &coefficient in &polynomial.coefficients()[..degree_bound] {
-                        coefficients.push(coefficient * power);
-                        power *= shift;
-                    }
-                    coefficients.resize(coset_size, K::Value::ZERO);
-                    Polynomial::with_coefficients(coefficients).decode2()
-                })
-                .collect();
-            (0..coset_size).map(move |k| {
-                let mut leaf = Vec::with_capacity(leaf_size);
-                for values in &evaluations {
-                    K::push(&mut leaf, values[k]);
-                }
-                (coset + k * num_cosets, leaf)
-            })
-        })
+        self.extender
+            .extend(&self.polynomials)
+            .map(|(index, values)| (index, K::make_leaf(values)))
     }
 
     fn leaf(&self, index: usize) -> Vec<F::BaseField> {
-        let x = Polynomial::<F>::coset_element2(index, self.num_leaves);
-        let mut leaf = Vec::with_capacity(self.polynomials.len() * K::Value::EXTENSION_DEGREE);
-        for polynomial in &self.polynomials {
-            let value = polynomial
-                .coefficients()
-                .iter()
-                .rev()
-                .fold(K::Value::ZERO, |value, &coefficient| {
-                    value * x + coefficient
-                });
-            K::push(&mut leaf, value);
-        }
-        leaf
+        let x = Polynomial::<F>::coset_element2(index, self.num_leaves());
+        let values = self
+            .polynomials
+            .iter()
+            .map(|polynomial| {
+                polynomial
+                    .coefficients()
+                    .iter()
+                    .rev()
+                    .fold(K::Value::ZERO, |value, &coefficient| {
+                        value * x + coefficient
+                    })
+            })
+            .collect();
+        K::make_leaf(values)
     }
 }
 
